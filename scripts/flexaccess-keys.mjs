@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// flexaccess-keys.mjs: generate and inspect FlexAccess Ed25519 authentication
-// keys with Node.js 22, 24, or 26 or newer (any non-end-of-life release). No
-// packages to install.
+// flexaccess-keys.mjs: generate and inspect FlexAccess ML-DSA-87 authentication
+// keys with Node.js 24.6 or newer, or 26 or newer (the non-end-of-life releases
+// with ML-DSA in node:crypto). No packages to install.
 //
 // Usage:
 //   node flexaccess-keys.mjs generate-auth-key [COMMENT] [-o FILE [--force]] [--json]
@@ -28,18 +28,19 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
-// The oldest Node.js release line that still receives security updates, and
-// the short-lived odd-numbered lines after it that are already end-of-life.
-const MIN_NODE_MAJOR = 22;
-const EOL_NODE_MAJORS = new Set([23, 25]);
+// The oldest Node.js release with ML-DSA in node:crypto, and the short-lived
+// odd-numbered line after it that is already end-of-life.
+const MIN_NODE = [24, 6];
+const EOL_NODE_MAJORS = new Set([25]);
 
-const PRIVATE_PREFIX = "ed25519-sec:";
-const PUBLIC_PREFIX = "ed25519-pub:";
-const PKCS8_HEADER = Buffer.from("302e020100300506032b657004220420", "hex");
+const PRIVATE_PREFIX = "mldsa87-sec:";
+const PUBLIC_PREFIX = "mldsa87-pub:";
+// PKCS#8 for an ML-DSA-87 key in seed form (RFC 9881): the 32-byte seed follows.
+const PKCS8_HEADER = Buffer.from("3034020100300b0609608648016503040313042280" + "20", "hex");
 // 32 bytes encode to 43 characters; the last one carries two zero bits.
 const KEY_B64URL = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 
-const USAGE = `Manage shared FlexAccess Ed25519 authentication keys (requires Node.js 22, 24, or 26+)
+const USAGE = `Manage shared FlexAccess ML-DSA-87 authentication keys (requires Node.js 24.6+ or 26+)
 
 Usage:
   flexaccess-keys.mjs generate-auth-key [COMMENT] [-o FILE [--force]] [--json]
@@ -52,7 +53,7 @@ generate-auth-key options:
       --json           Print the authorized-key entry and private key as JSON
 
 show-auth-key options:
-      --private-key-file FILE  Path to the Ed25519 authentication private key file
+      --private-key-file FILE  Path to the ML-DSA-87 authentication private key file
   -c, --comment COMMENT        Replace the comment stored in the key file header
       --json                   Print the authorized-key entry as JSON
 `;
@@ -84,7 +85,7 @@ function authorizedKey(publicB64, comment) {
 function derivePublic(seedB64) {
   const der = Buffer.concat([PKCS8_HEADER, Buffer.from(seedB64, "base64url")]);
   const privateKey = createPrivateKey({ key: der, format: "der", type: "pkcs8" });
-  return createPublicKey(privateKey).export({ format: "jwk" }).x;
+  return createPublicKey(privateKey).export({ format: "jwk" }).pub;
 }
 
 function rfc3339Utc(date) {
@@ -158,8 +159,10 @@ function generateAuthKey(args) {
   }
 
   const comment = validateComment(positionals[0] ?? "");
-  const { privateKey } = generateKeyPairSync("ed25519");
-  const { d: seed, x: publicB64 } = privateKey.export({ format: "jwk" });
+  // The JWK `priv` of an ML-DSA key is its 32-byte seed; both fields are
+  // already unpadded base64url, the token encoding.
+  const { privateKey } = generateKeyPairSync("ml-dsa-87");
+  const { priv: seed, pub: publicB64 } = privateKey.export({ format: "jwk" });
   const entry = authorizedKey(publicB64, comment);
 
   if (values.json) {
@@ -168,7 +171,7 @@ function generateAuthKey(args) {
   }
 
   const keyFile =
-    "# Ed25519 authentication key\n" +
+    "# ML-DSA-87 authentication key\n" +
     `# Created: ${rfc3339Utc(new Date())}\n` +
     `# Public key: ${entry}\n` +
     `${PRIVATE_PREFIX}${seed}\n`;
@@ -224,7 +227,7 @@ function showAuthKey(args) {
   if (!KEY_B64URL.test(seed)) {
     throw new CliError(
       `Invalid authentication private key in ${path}: ` +
-        "Ed25519 private key must be 43 base64url characters encoding 32 bytes",
+        "ML-DSA-87 private key must be 43 base64url characters encoding 32 bytes",
     );
   }
   const publicB64 = derivePublic(seed);
@@ -273,11 +276,12 @@ function main(argv) {
 
 // Set exitCode rather than calling process.exit() so buffered stdout/stderr
 // (for example when piped) is always written out before Node exits.
-const nodeMajor = Number(process.versions.node.split(".")[0]);
-if (nodeMajor < MIN_NODE_MAJOR || EOL_NODE_MAJORS.has(nodeMajor)) {
+const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
+const tooOld = nodeMajor < MIN_NODE[0] || (nodeMajor === MIN_NODE[0] && nodeMinor < MIN_NODE[1]);
+if (tooOld || EOL_NODE_MAJORS.has(nodeMajor)) {
   console.error(
-    `Error: Node.js ${process.version} is end-of-life and no longer receives security ` +
-      `updates; use Node.js ${MIN_NODE_MAJOR}, 24, or 26 or newer`,
+    `Error: Node.js ${process.version} is end-of-life or has no ML-DSA support; ` +
+      `use Node.js ${MIN_NODE.join(".")} or newer, or 26 or newer`,
   );
   process.exitCode = 1;
 } else {

@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["cryptography>=50.0.0"]
 # ///
-"""Generate and inspect FlexAccess Ed25519 authentication keys with Python 3.11
+"""Generate and inspect FlexAccess ML-DSA-87 authentication keys with Python 3.11
 or newer (any non-end-of-life release).
 
 Usage:
@@ -65,11 +65,11 @@ if cryptography_parts < MIN_CRYPTOGRAPHY:
         f"vulnerabilities; {INSTALL_HINT}"
     )
 
-from cryptography.hazmat.primitives import serialization  # noqa: E402
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
+from cryptography.exceptions import UnsupportedAlgorithm  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey  # noqa: E402
 
-PRIVATE_PREFIX = "ed25519-sec:"
-PUBLIC_PREFIX = "ed25519-pub:"
+PRIVATE_PREFIX = "mldsa87-sec:"
+PUBLIC_PREFIX = "mldsa87-pub:"
 PUBLIC_HEADER = "# Public key:"
 # 32 bytes encode to 43 characters; the last one carries two zero bits.
 KEY_B64URL = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
@@ -84,10 +84,19 @@ def b64url(raw):
 
 
 def public_b64(private_key):
-    raw = private_key.public_key().public_bytes(
-        serialization.Encoding.Raw, serialization.PublicFormat.Raw
-    )
-    return b64url(raw)
+    return b64url(private_key.public_key().public_bytes_raw())
+
+
+def private_key_from_seed(seed):
+    """Expand a FIPS 204 seed. A `cryptography` linked against a system OpenSSL
+    without ML-DSA cannot; the wheels on PyPI can."""
+    try:
+        return MLDSA87PrivateKey.from_seed_bytes(seed)
+    except UnsupportedAlgorithm:
+        raise CliError(
+            f"this cryptography {cryptography_version} build has no ML-DSA-87 support; "
+            f"{INSTALL_HINT}"
+        )
 
 
 def validate_comment(comment):
@@ -147,12 +156,9 @@ def generate_auth_key(args):
     if args.force and args.output is None:
         raise CliError("--force requires --output")
     comment = validate_comment(args.comment)
-    private_key = Ed25519PrivateKey.generate()
-    seed = private_key.private_bytes(
-        serialization.Encoding.Raw,
-        serialization.PrivateFormat.Raw,
-        serialization.NoEncryption(),
-    )
+    # The private key is stored as its FIPS 204 seed.
+    seed = secrets.token_bytes(32)
+    private_key = private_key_from_seed(seed)
     private_token = PRIVATE_PREFIX + b64url(seed)
     entry = authorized_key(public_b64(private_key), comment)
 
@@ -162,7 +168,7 @@ def generate_auth_key(args):
 
     created = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     key_file = (
-        "# Ed25519 authentication key\n"
+        "# ML-DSA-87 authentication key\n"
         f"# Created: {created}\n"
         f"{PUBLIC_HEADER} {entry}\n"
         f"{private_token}\n"
@@ -204,10 +210,10 @@ def show_auth_key(args):
     if not KEY_B64URL.fullmatch(encoded):
         raise CliError(
             f"Invalid authentication private key in {path}: "
-            "Ed25519 private key must be 43 base64url characters encoding 32 bytes"
+            "ML-DSA-87 private key must be 43 base64url characters encoding 32 bytes"
         )
     seed = base64.urlsafe_b64decode(encoded + "=")
-    public = public_b64(Ed25519PrivateKey.from_private_bytes(seed))
+    public = public_b64(private_key_from_seed(seed))
 
     if args.comment is not None:
         comment = validate_comment(args.comment)
@@ -232,12 +238,12 @@ def show_auth_key(args):
 def parser():
     root = argparse.ArgumentParser(
         prog="flexaccess-keys.py",
-        description="Manage shared FlexAccess Ed25519 authentication keys",
+        description="Manage shared FlexAccess ML-DSA-87 authentication keys",
     )
     commands = root.add_subparsers(dest="command", metavar="COMMAND", required=True)
 
     generate = commands.add_parser(
-        "generate-auth-key", help="Generate an Ed25519 authentication private key"
+        "generate-auth-key", help="Generate an ML-DSA-87 authentication private key"
     )
     generate.add_argument(
         "comment", nargs="?", default="", help="Comment appended to the authorized-key entry"
@@ -262,7 +268,7 @@ def parser():
     show.add_argument(
         "--private-key-file",
         required=True,
-        help="Path to the Ed25519 authentication private key file",
+        help="Path to the ML-DSA-87 authentication private key file",
     )
     show.add_argument(
         "-c", "--comment", help="Replace the comment stored in the key file header"

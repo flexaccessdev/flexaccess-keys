@@ -1,25 +1,37 @@
 # FlexAccess authentication key format
 
-This document is the normative specification of the shared Ed25519
+This document is the normative specification of the shared ML-DSA-87
 authentication key format. `flexaccess-keys` is the canonical implementation;
 consumers (such as tunnel-rs) must treat this repository as the single source
 of truth for key encoding, key files, and authorized-keys documents, and must
 not reimplement them.
 
+## Algorithm
+
+Keys are ML-DSA-87 (FIPS 204), the signature algorithm of NSA's CNSA 2.0
+suite. There is no other algorithm and no fallback: a token with any other
+prefix, such as the earlier `ed25519-sec:` / `ed25519-pub:`, is not a key.
+
 ## Tokens
 
-A key token is a prefix followed by exactly 32 raw bytes encoded as URL-safe
-base64 without padding (RFC 4648 §5, `=` removed):
+A key token is a prefix followed by raw bytes encoded as URL-safe base64
+without padding (RFC 4648 §5, `=` removed):
 
 ```text
-ed25519-sec:<base64url(32-byte private seed)>
-ed25519-pub:<base64url(32-byte public key)>
+mldsa87-sec:<base64url(32-byte FIPS 204 key-generation seed)>
+mldsa87-pub:<base64url(2592-byte ML-DSA-87 public key)>
 ```
 
-The encoded portion is always 43 characters. Parsers must reject tokens with
-a missing or unknown prefix, non-base64url characters, or a decoded length
-other than 32 bytes. Public keys must additionally be valid Ed25519 points;
-signatures are verified strictly (`verify_strict`).
+The private token holds the seed ξ that FIPS 204 `ML-DSA.KeyGen_internal`
+expands into the key pair, the same seed form RFC 9881 uses in PKCS#8; its
+encoded portion is always 43 characters. The public token holds the raw
+2592-byte public key `pk`; its encoded portion is always 3456 characters.
+Parsers must reject tokens with a missing or unknown prefix, non-base64url
+characters, or a decoded length other than 32 (private) or 2592 (public)
+bytes. Signatures are 4627 bytes.
+
+A public key's fingerprint, for logs and UIs, is `SHA256:` followed by the
+unpadded base64url SHA-256 of the raw public key.
 
 ## Private-key file
 
@@ -27,10 +39,10 @@ The canonical private-key file is the private token preceded by three `#`
 header lines:
 
 ```text
-# Ed25519 authentication key
-# Created: <RFC 3339 UTC instant, e.g. 2026-08-17T19:00:00Z>
-# Public key: ed25519-pub:<public key> <comment>
-ed25519-sec:<private seed>
+# ML-DSA-87 authentication key
+# Created: <RFC 3339 UTC instant, e.g. 2026-12-03T19:00:00Z>
+# Public key: mldsa87-pub:<public key> <comment>
+mldsa87-sec:<private seed>
 ```
 
 Parsing rules:
@@ -38,7 +50,7 @@ Parsing rules:
 - Each line is trimmed of surrounding whitespace.
 - Blank lines and lines starting with `#` are ignored.
 - Exactly one key line must remain; zero or more than one is an error.
-- The headers are optional: a file containing only the bare `ed25519-sec:`
+- The headers are optional: a file containing only the bare `mldsa87-sec:`
   token is valid.
 
 When deriving an authorized-key entry from a private-key file, an explicitly
@@ -63,8 +75,8 @@ entry per line:
 
 ```text
 # clients
-ed25519-pub:<public key> alice laptop
-ed25519-pub:<public key> build server
+mldsa87-pub:<public key> alice laptop
+mldsa87-pub:<public key> build server
 ```
 
 Parsing rules:
@@ -81,4 +93,6 @@ Parsing rules:
 The key format carries no message framing. Each application defines its own
 domain-separated transcript and passes those bytes to the raw sign/verify
 operations; two applications sharing a key can never accept each other's
-signatures as long as their domains differ.
+signatures as long as their domains differ. Signing is pure ML-DSA with an
+empty FIPS 204 context string, and hedged (randomized): two signatures of one
+message differ, and both verify.
