@@ -32,14 +32,15 @@ bytes. Signatures are 4627 bytes.
 
 ## Fingerprints
 
-A public key's fingerprint is `SHA256:` followed by the unpadded base64url
-SHA-256 of the raw 2592-byte public key; the encoded portion is always 43
+A public key's fingerprint is `SHA384:` followed by the unpadded base64url
+SHA-384 of the raw 2592-byte public key; the encoded portion is always 64
 characters. It names a key in logs and UIs, and it is what a peer *pins*: a
 client that is given a server's fingerprint accepts the server's full public
-key only if it hashes to that fingerprint. Pinning a fingerprint is as strong
-as pinning the key, because SHA-256's second-preimage resistance holds against
-quantum attackers too. Parsers must reject a missing or different prefix,
-non-base64url characters, or a decoded length other than 32 bytes.
+key only if it hashes to that fingerprint. SHA-384 is the hash CNSA 2.0
+specifies, and pinning a fingerprint is as strong as pinning the key, because
+its second-preimage resistance holds against quantum attackers too. Parsers
+must reject a missing or different prefix (a `SHA256:` fingerprint is not
+one), non-base64url characters, or a decoded length other than 48 bytes.
 
 A fingerprint match proves only that a key is the one the pin names, so the
 pin is worth what its source is worth. A client must obtain the fingerprint

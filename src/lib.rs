@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::digest::{SHA384, digest};
 use aws_lc_rs::signature::{KeyPair, ML_DSA_87, ML_DSA_87_SIGNING, ParsedPublicKey, PqdsaKeyPair};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
 use zeroize::Zeroizing;
@@ -32,7 +32,7 @@ pub const PUBLIC_KEY_LENGTH: usize = 2592;
 pub const SIGNATURE_LENGTH: usize = 4627;
 
 /// The prefix of a public key's [`Fingerprint`].
-pub const FINGERPRINT_PREFIX: &str = "SHA256:";
+pub const FINGERPRINT_PREFIX: &str = "SHA384:";
 
 pub type Seed = [u8; SEED_LENGTH];
 pub type PublicKeyBytes = [u8; PUBLIC_KEY_LENGTH];
@@ -119,10 +119,10 @@ impl PublicKey {
     /// The key's [`Fingerprint`]: a short, stable name for logs and UIs,
     /// and what a peer pins in place of the 3468-character token.
     pub fn fingerprint(&self) -> Fingerprint {
-        let hash: [u8; FINGERPRINT_LENGTH] = digest(&SHA256, self.as_bytes())
+        let hash: [u8; FINGERPRINT_LENGTH] = digest(&SHA384, self.as_bytes())
             .as_ref()
             .try_into()
-            .expect("SHA-256 is 32 bytes");
+            .expect("SHA-384 is 48 bytes");
         Fingerprint(hash)
     }
 
@@ -165,13 +165,14 @@ impl fmt::Debug for PublicKey {
     }
 }
 
-const FINGERPRINT_LENGTH: usize = 32;
+const FINGERPRINT_LENGTH: usize = 48;
 
-/// The SHA-256 of a raw ML-DSA-87 public key, written `SHA256:` and 43
-/// unpadded base64url characters. Pinning one is as strong as pinning the key
-/// itself: SHA-256's second-preimage resistance holds against quantum
-/// attackers too, so a peer that presents its full key can be checked against
-/// the 50-character fingerprint a person entered.
+/// The SHA-384 of a raw ML-DSA-87 public key, written `SHA384:` and 64
+/// unpadded base64url characters. SHA-384 is the CNSA 2.0 hash, and pinning a
+/// fingerprint is as strong as pinning the key itself: its second-preimage
+/// resistance holds against quantum attackers too, so a peer that presents
+/// its full key can be checked against the 71-character fingerprint a person
+/// entered.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Fingerprint([u8; FINGERPRINT_LENGTH]);
 
@@ -720,7 +721,7 @@ mod tests {
     fn seed_expansion_matches_other_implementations() {
         assert_eq!(
             key(42).public_key().fingerprint().to_string(),
-            "SHA256:1DEo-oqMeFwdRMnn21ONv53Yj-bIrZEaNEvOwQF8bVQ"
+            "SHA384:_5PxdZN4c1bbILDQ2xYqCdlR7RkSmyHgsGwAsW-IQyc8HwliX01KUeAhxbp1EUT3"
         );
     }
 
@@ -742,13 +743,21 @@ mod tests {
 
         assert!(encoded.parse::<Fingerprint>().is_err());
         assert!(format!("SHA512:{encoded}").parse::<Fingerprint>().is_err());
+        // A SHA-256 fingerprint is not a fingerprint, whatever its prefix.
+        let sha256 = BASE64.encode([0u8; 32]);
+        assert!(format!("SHA256:{sha256}").parse::<Fingerprint>().is_err());
+        assert!(
+            format!("{FINGERPRINT_PREFIX}{sha256}")
+                .parse::<Fingerprint>()
+                .is_err()
+        );
         assert!(
             format!("{FINGERPRINT_PREFIX}!!!")
                 .parse::<Fingerprint>()
                 .is_err()
         );
         assert!(
-            format!("{FINGERPRINT_PREFIX}{}", &encoded[..42])
+            format!("{FINGERPRINT_PREFIX}{}", &encoded[..63])
                 .parse::<Fingerprint>()
                 .is_err()
         );

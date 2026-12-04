@@ -41,7 +41,7 @@ enum Command {
         #[arg(short, long, conflicts_with = "fingerprint")]
         comment: Option<String>,
 
-        /// Print the key's SHA256 fingerprint, which a peer pins, instead of
+        /// Print the key's SHA384 fingerprint, which a peer pins, instead of
         /// the authorized-key entry
         #[arg(long)]
         fingerprint: bool,

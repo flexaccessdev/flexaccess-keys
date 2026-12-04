@@ -218,7 +218,7 @@ def show_auth_key(args):
     public = public_b64(private_key)
     if args.fingerprint:
         raw = private_key.public_key().public_bytes_raw()
-        fingerprint = "SHA256:" + b64url(hashlib.sha256(raw).digest())
+        fingerprint = "SHA384:" + b64url(hashlib.sha384(raw).digest())
         print(dump_json({"fingerprint": fingerprint}) if args.json else fingerprint)
         return
 
@@ -284,7 +284,7 @@ def parser():
     shown.add_argument(
         "--fingerprint",
         action="store_true",
-        help="Print the key's SHA256 fingerprint, which a peer pins, instead of the "
+        help="Print the key's SHA384 fingerprint, which a peer pins, instead of the "
         "authorized-key entry",
     )
     show.add_argument(

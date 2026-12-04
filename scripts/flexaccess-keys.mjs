@@ -56,7 +56,7 @@ generate-auth-key options:
 show-auth-key options:
       --private-key-file FILE  Path to the ML-DSA-87 authentication private key file
   -c, --comment COMMENT        Replace the comment stored in the key file header
-      --fingerprint            Print the key's SHA256 fingerprint, which a peer
+      --fingerprint            Print the key's SHA384 fingerprint, which a peer
                                pins, instead of the authorized-key entry
       --json                   Print the authorized-key entry (or fingerprint) as JSON
 `;
@@ -240,7 +240,7 @@ function showAuthKey(args) {
   const publicB64 = derivePublic(seed);
   if (values.fingerprint) {
     const fingerprint =
-      "SHA256:" + createHash("sha256").update(Buffer.from(publicB64, "base64url")).digest("base64url");
+      "SHA384:" + createHash("sha384").update(Buffer.from(publicB64, "base64url")).digest("base64url");
     console.log(values.json ? JSON.stringify({ fingerprint }) : fingerprint);
     return;
   }
