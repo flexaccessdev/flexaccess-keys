@@ -30,8 +30,16 @@ Parsers must reject tokens with a missing or unknown prefix, non-base64url
 characters, or a decoded length other than 32 (private) or 2592 (public)
 bytes. Signatures are 4627 bytes.
 
-A public key's fingerprint, for logs and UIs, is `SHA256:` followed by the
-unpadded base64url SHA-256 of the raw public key.
+## Fingerprints
+
+A public key's fingerprint is `SHA256:` followed by the unpadded base64url
+SHA-256 of the raw 2592-byte public key; the encoded portion is always 43
+characters. It names a key in logs and UIs, and it is what a peer *pins*: a
+client that is given a server's fingerprint accepts the server's full public
+key only if it hashes to that fingerprint. Pinning a fingerprint is as strong
+as pinning the key, because SHA-256's second-preimage resistance holds against
+quantum attackers too. Parsers must reject a missing or different prefix,
+non-base64url characters, or a decoded length other than 32 bytes.
 
 ## Private-key file
 

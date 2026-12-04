@@ -14,7 +14,7 @@ key-file format:
 
 ```text
 generate-auth-key [COMMENT] [-o FILE [--force]] [--json]
-show-auth-key --private-key-file FILE [-c COMMENT] [--json]
+show-auth-key --private-key-file FILE [-c COMMENT | --fingerprint] [--json]
 ```
 
 So a key made by either script can be read by the binary, by the Rust library,
@@ -45,6 +45,12 @@ Write a private key file with mode `0600` and append its authorized-key entry:
 ```bash
 node flexaccess-keys.mjs generate-auth-key "alice laptop" --output client.key
 node flexaccess-keys.mjs show-auth-key --private-key-file client.key >> authorized_keys
+```
+
+Print the fingerprint a client pins to authenticate a server holding a key:
+
+```bash
+node flexaccess-keys.mjs show-auth-key --private-key-file server.key --fingerprint
 ```
 
 Swap `node flexaccess-keys.mjs` for `uv run flexaccess-keys.py`; nothing else
