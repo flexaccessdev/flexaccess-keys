@@ -609,7 +609,8 @@ pub fn generate_auth_key_command(
 
 /// Shared implementation for application and standalone `show-auth-key`
 /// commands. With `fingerprint`, it prints the key's [`Fingerprint`] — what a
-/// peer pins — in place of the authorized-key entry.
+/// peer pins — in place of the authorized-key entry; that depends on the key
+/// alone, so the file's header comment is never read for it.
 #[cfg(feature = "commands")]
 pub fn show_auth_key_command(
     path: &Path,
@@ -617,14 +618,11 @@ pub fn show_auth_key_command(
     fingerprint: bool,
     json: bool,
 ) -> Result<()> {
-    let content = std::fs::read_to_string(path).map_err(|source| Error::ReadFile {
-        kind: "private key",
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let entry = authorized_key_from_private_file(&content, &path.display().to_string(), comment)?;
     if fingerprint {
-        let fingerprint = entry.public_key().fingerprint().to_string();
+        let fingerprint = load_private_key(path)?
+            .public_key()
+            .fingerprint()
+            .to_string();
         if json {
             println!("{}", serde_json::json!({ "fingerprint": fingerprint }));
         } else {
@@ -632,7 +630,14 @@ pub fn show_auth_key_command(
         }
         return Ok(());
     }
-    let authorized_key = entry.to_string();
+    let content = std::fs::read_to_string(path).map_err(|source| Error::ReadFile {
+        kind: "private key",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let authorized_key =
+        authorized_key_from_private_file(&content, &path.display().to_string(), comment)?
+            .to_string();
     if json {
         println!(
             "{}",
@@ -889,6 +894,25 @@ mod tests {
             authorized_key_from_private_file(&content, "fixture", None).unwrap(),
             private_key.authorized_key("alice").unwrap()
         );
+    }
+
+    /// The fingerprint depends on the key alone: a header comment the
+    /// authorized-key output would refuse does not stop it.
+    #[cfg(feature = "commands")]
+    #[test]
+    fn fingerprint_command_ignores_the_header_comment() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("server.key");
+        let private_key = PrivateKey::generate().unwrap();
+        let content = format!(
+            "# Public key: {} bad\rcomment\n{}\n",
+            private_key.public_key().to_token(),
+            private_key.to_token()
+        );
+        std::fs::write(&path, &content).unwrap();
+        assert!(authorized_key_from_private_file(&content, "fixture", None).is_err());
+        show_auth_key_command(&path, None, true, false).unwrap();
+        show_auth_key_command(&path, None, true, true).unwrap();
     }
 
     #[test]

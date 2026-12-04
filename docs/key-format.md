@@ -41,6 +41,19 @@ as pinning the key, because SHA-256's second-preimage resistance holds against
 quantum attackers too. Parsers must reject a missing or different prefix,
 non-base64url characters, or a decoded length other than 32 bytes.
 
+A fingerprint match proves only that a key is the one the pin names, so the
+pin is worth what its source is worth. A client must obtain the fingerprint
+from a source it already trusts — its own configuration, set by the server's
+operator out of band — never from the connection it is checking: a key and
+fingerprint learned together from an unauthenticated peer are an
+attacker-chosen pair that matches by construction. Matching is also not
+authentication: the client must then verify, under the matched key, the
+server's signature over the application's authentication transcript bound to
+that connection, so that a peer merely presenting the server's public key is
+refused. (SSH separates the same two steps: SSHFP records are trusted only
+when DNSSEC-validated, RFC 4255 §4, and the host key is accepted only once it
+has signed the key exchange hash, RFC 4253 §8.)
+
 ## Private-key file
 
 The canonical private-key file is the private token preceded by three `#`
