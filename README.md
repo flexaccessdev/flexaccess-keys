@@ -164,7 +164,7 @@ flexaccess-keys show-auth-key --private-key-file client.key > authorized_keys
 
 # The fingerprint a client pins to authenticate a server holding this key
 flexaccess-keys show-auth-key --private-key-file server.key --fingerprint
-# SHA256:...
+# SHA384:...
 
 # 0.5-compatible structured generation for automation
 flexaccess-keys generate-auth-key "alice laptop" --json
@@ -182,7 +182,7 @@ private-key token to stdout as one JSON object without creating a file.
 Public-key output is deliberately separate. `show-auth-key` derives the entry
 from the private key and writes it to stdout; pass `--comment` to replace the
 stored comment, or add `--json` and select `.authorized_key` with `jq` for
-structured automation. `--fingerprint` prints the key's `SHA256:` fingerprint
+structured automation. `--fingerprint` prints the key's `SHA384:` fingerprint
 instead (`.fingerprint` with `--json`): a server's operator hands it to clients,
 which pin it to authenticate the server. Stderr is reserved for errors in every
 mode.
@@ -220,7 +220,7 @@ The primary API consists of:
 - `PrivateKey`: generate, parse, serialize, derive a public key, and sign an
   application-defined message;
 - `PublicKey`: parse, serialize, fingerprint, and verify a signature;
-- `Fingerprint`: parse and display a `SHA256:` fingerprint, and check whether
+- `Fingerprint`: parse and display a `SHA384:` fingerprint, and check whether
   it names a given public key;
 - `AuthorizedKey` and `AuthorizedKeys`: comments and authorized-key parsing;
 - private-key and authorized-key file loaders;
