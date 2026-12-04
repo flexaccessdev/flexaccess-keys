@@ -30,8 +30,29 @@ Parsers must reject tokens with a missing or unknown prefix, non-base64url
 characters, or a decoded length other than 32 (private) or 2592 (public)
 bytes. Signatures are 4627 bytes.
 
-A public key's fingerprint, for logs and UIs, is `SHA256:` followed by the
-unpadded base64url SHA-256 of the raw public key.
+## Fingerprints
+
+A public key's fingerprint is `SHA256:` followed by the unpadded base64url
+SHA-256 of the raw 2592-byte public key; the encoded portion is always 43
+characters. It names a key in logs and UIs, and it is what a peer *pins*: a
+client that is given a server's fingerprint accepts the server's full public
+key only if it hashes to that fingerprint. Pinning a fingerprint is as strong
+as pinning the key, because SHA-256's second-preimage resistance holds against
+quantum attackers too. Parsers must reject a missing or different prefix,
+non-base64url characters, or a decoded length other than 32 bytes.
+
+A fingerprint match proves only that a key is the one the pin names, so the
+pin is worth what its source is worth. A client must obtain the fingerprint
+from a source it already trusts — its own configuration, set by the server's
+operator out of band — never from the connection it is checking: a key and
+fingerprint learned together from an unauthenticated peer are an
+attacker-chosen pair that matches by construction. Matching is also not
+authentication: the client must then verify, under the matched key, the
+server's signature over the application's authentication transcript bound to
+that connection, so that a peer merely presenting the server's public key is
+refused. (SSH separates the same two steps: SSHFP records are trusted only
+when DNSSEC-validated, RFC 4255 §4, and the host key is accepted only once it
+has signed the key exchange hash, RFC 4253 §8.)
 
 ## Private-key file
 

@@ -11,6 +11,7 @@
 // https://github.com/flexaccessdev/flexaccess-keys/blob/main/docs/key-format.md
 
 import {
+  createHash,
   createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
@@ -44,7 +45,7 @@ const USAGE = `Manage shared FlexAccess ML-DSA-87 authentication keys (requires 
 
 Usage:
   flexaccess-keys.mjs generate-auth-key [COMMENT] [-o FILE [--force]] [--json]
-  flexaccess-keys.mjs show-auth-key --private-key-file FILE [-c COMMENT] [--json]
+  flexaccess-keys.mjs show-auth-key --private-key-file FILE [-c COMMENT | --fingerprint] [--json]
 
 generate-auth-key options:
   [COMMENT]            Comment appended to the authorized-key entry
@@ -55,7 +56,9 @@ generate-auth-key options:
 show-auth-key options:
       --private-key-file FILE  Path to the ML-DSA-87 authentication private key file
   -c, --comment COMMENT        Replace the comment stored in the key file header
-      --json                   Print the authorized-key entry as JSON
+      --fingerprint            Print the key's SHA256 fingerprint, which a peer
+                               pins, instead of the authorized-key entry
+      --json                   Print the authorized-key entry (or fingerprint) as JSON
 `;
 
 class CliError extends Error {}
@@ -186,11 +189,15 @@ function showAuthKey(args) {
   const { values, positionals } = parse(args, {
     "private-key-file": { type: "string" },
     comment: { type: "string", short: "c" },
+    fingerprint: { type: "boolean" },
     json: { type: "boolean" },
     help: { type: "boolean", short: "h" },
   });
   if (values.help) return void process.stdout.write(USAGE);
   if (positionals.length > 0) throw new CliError(`unexpected argument '${positionals[0]}'`);
+  if (values.fingerprint && values.comment !== undefined) {
+    throw new CliError("--fingerprint cannot be used with --comment");
+  }
   if (values["private-key-file"] === undefined) {
     throw new CliError(
       "the following required arguments were not provided: --private-key-file <FILE>",
@@ -231,6 +238,12 @@ function showAuthKey(args) {
     );
   }
   const publicB64 = derivePublic(seed);
+  if (values.fingerprint) {
+    const fingerprint =
+      "SHA256:" + createHash("sha256").update(Buffer.from(publicB64, "base64url")).digest("base64url");
+    console.log(values.json ? JSON.stringify({ fingerprint }) : fingerprint);
+    return;
+  }
 
   let comment = "";
   if (values.comment !== undefined) {

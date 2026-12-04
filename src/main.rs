@@ -38,10 +38,15 @@ enum Command {
         private_key_file: PathBuf,
 
         /// Replace the comment stored in the key file header
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "fingerprint")]
         comment: Option<String>,
 
-        /// Print the authorized-key entry as JSON
+        /// Print the key's SHA256 fingerprint, which a peer pins, instead of
+        /// the authorized-key entry
+        #[arg(long)]
+        fingerprint: bool,
+
+        /// Print the authorized-key entry (or fingerprint) as JSON
         #[arg(long)]
         json: bool,
     },
@@ -83,10 +88,12 @@ fn main() -> flexaccess_keys::Result<()> {
         Command::ShowAuthKey {
             private_key_file,
             comment,
+            fingerprint,
             json,
         } => flexaccess_keys::show_auth_key_command(
             &expand_tilde(private_key_file),
             comment.as_deref(),
+            fingerprint,
             json,
         ),
     }

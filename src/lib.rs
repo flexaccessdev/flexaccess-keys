@@ -31,6 +31,9 @@ pub const SEED_LENGTH: usize = 32;
 pub const PUBLIC_KEY_LENGTH: usize = 2592;
 pub const SIGNATURE_LENGTH: usize = 4627;
 
+/// The prefix of a public key's [`Fingerprint`].
+pub const FINGERPRINT_PREFIX: &str = "SHA256:";
+
 pub type Seed = [u8; SEED_LENGTH];
 pub type PublicKeyBytes = [u8; PUBLIC_KEY_LENGTH];
 
@@ -113,11 +116,14 @@ impl PublicKey {
         format!("{PUBLIC_KEY_PREFIX}{}", BASE64.encode(self.as_bytes()))
     }
 
-    /// A short, stable name for the key in logs and UIs: `SHA256:` and the
-    /// unpadded base64url SHA-256 of the raw public key. The full token is
-    /// 3468 characters.
-    pub fn fingerprint(&self) -> String {
-        format!("SHA256:{}", BASE64.encode(digest(&SHA256, self.as_bytes())))
+    /// The key's [`Fingerprint`]: a short, stable name for logs and UIs,
+    /// and what a peer pins in place of the 3468-character token.
+    pub fn fingerprint(&self) -> Fingerprint {
+        let hash: [u8; FINGERPRINT_LENGTH] = digest(&SHA256, self.as_bytes())
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 is 32 bytes");
+        Fingerprint(hash)
     }
 
     /// Verify an ML-DSA-87 signature over an application-defined
@@ -154,7 +160,60 @@ impl fmt::Display for PublicKey {
 impl fmt::Debug for PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("PublicKey")
-            .field(&self.fingerprint())
+            .field(&self.fingerprint().to_string())
+            .finish()
+    }
+}
+
+const FINGERPRINT_LENGTH: usize = 32;
+
+/// The SHA-256 of a raw ML-DSA-87 public key, written `SHA256:` and 43
+/// unpadded base64url characters. Pinning one is as strong as pinning the key
+/// itself: SHA-256's second-preimage resistance holds against quantum
+/// attackers too, so a peer that presents its full key can be checked against
+/// the 50-character fingerprint a person entered.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Fingerprint([u8; FINGERPRINT_LENGTH]);
+
+impl Fingerprint {
+    /// Whether `public_key` is the key this fingerprint names.
+    pub fn matches(&self, public_key: &PublicKey) -> bool {
+        public_key.fingerprint() == *self
+    }
+}
+
+impl FromStr for Fingerprint {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let encoded = text.strip_prefix(FINGERPRINT_PREFIX).ok_or_else(|| {
+            Error::Invalid(format!(
+                "Key fingerprint must start with '{FINGERPRINT_PREFIX}'"
+            ))
+        })?;
+        let bytes = BASE64.decode(encoded).map_err(|error| {
+            Error::Invalid(format!("Key fingerprint is not valid base64url: {error}"))
+        })?;
+        let hash = bytes.try_into().map_err(|bytes: Vec<u8>| {
+            Error::Invalid(format!(
+                "Key fingerprint must decode to {FINGERPRINT_LENGTH} bytes, got {}",
+                bytes.len()
+            ))
+        })?;
+        Ok(Self(hash))
+    }
+}
+
+impl fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{FINGERPRINT_PREFIX}{}", BASE64.encode(self.0))
+    }
+}
+
+impl fmt::Debug for Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Fingerprint")
+            .field(&self.to_string())
             .finish()
     }
 }
@@ -549,9 +608,28 @@ pub fn generate_auth_key_command(
 }
 
 /// Shared implementation for application and standalone `show-auth-key`
-/// commands.
+/// commands. With `fingerprint`, it prints the key's [`Fingerprint`] — what a
+/// peer pins — in place of the authorized-key entry; that depends on the key
+/// alone, so the file's header comment is never read for it.
 #[cfg(feature = "commands")]
-pub fn show_auth_key_command(path: &Path, comment: Option<&str>, json: bool) -> Result<()> {
+pub fn show_auth_key_command(
+    path: &Path,
+    comment: Option<&str>,
+    fingerprint: bool,
+    json: bool,
+) -> Result<()> {
+    if fingerprint {
+        let fingerprint = load_private_key(path)?
+            .public_key()
+            .fingerprint()
+            .to_string();
+        if json {
+            println!("{}", serde_json::json!({ "fingerprint": fingerprint }));
+        } else {
+            println!("{fingerprint}");
+        }
+        return Ok(());
+    }
     let content = std::fs::read_to_string(path).map_err(|source| Error::ReadFile {
         kind: "private key",
         path: path.to_path_buf(),
@@ -641,8 +719,45 @@ mod tests {
     #[test]
     fn seed_expansion_matches_other_implementations() {
         assert_eq!(
-            key(42).public_key().fingerprint(),
+            key(42).public_key().fingerprint().to_string(),
             "SHA256:1DEo-oqMeFwdRMnn21ONv53Yj-bIrZEaNEvOwQF8bVQ"
+        );
+    }
+
+    #[test]
+    fn fingerprints_round_trip_and_match_only_their_key() {
+        let public_key = key(42).public_key();
+        let fingerprint = public_key.fingerprint();
+        let parsed: Fingerprint = fingerprint.to_string().parse().unwrap();
+
+        assert_eq!(parsed, fingerprint);
+        assert!(parsed.matches(&public_key));
+        assert!(!parsed.matches(&key(43).public_key()));
+    }
+
+    #[test]
+    fn rejects_malformed_fingerprints() {
+        let valid = key(42).public_key().fingerprint().to_string();
+        let encoded = valid.strip_prefix(FINGERPRINT_PREFIX).unwrap();
+
+        assert!(encoded.parse::<Fingerprint>().is_err());
+        assert!(format!("SHA512:{encoded}").parse::<Fingerprint>().is_err());
+        assert!(
+            format!("{FINGERPRINT_PREFIX}!!!")
+                .parse::<Fingerprint>()
+                .is_err()
+        );
+        assert!(
+            format!("{FINGERPRINT_PREFIX}{}", &encoded[..42])
+                .parse::<Fingerprint>()
+                .is_err()
+        );
+        assert!(
+            key(42)
+                .public_key()
+                .to_token()
+                .parse::<Fingerprint>()
+                .is_err()
         );
     }
 
@@ -726,7 +841,7 @@ mod tests {
         assert_eq!(format!("{private_key:?}"), "PrivateKey([REDACTED])");
         assert_eq!(
             format!("{public_key:?}"),
-            format!("PublicKey({:?})", public_key.fingerprint())
+            format!("PublicKey({:?})", public_key.fingerprint().to_string())
         );
     }
 
@@ -779,6 +894,25 @@ mod tests {
             authorized_key_from_private_file(&content, "fixture", None).unwrap(),
             private_key.authorized_key("alice").unwrap()
         );
+    }
+
+    /// The fingerprint depends on the key alone: a header comment the
+    /// authorized-key output would refuse does not stop it.
+    #[cfg(feature = "commands")]
+    #[test]
+    fn fingerprint_command_ignores_the_header_comment() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("server.key");
+        let private_key = PrivateKey::generate().unwrap();
+        let content = format!(
+            "# Public key: {} bad\rcomment\n{}\n",
+            private_key.public_key().to_token(),
+            private_key.to_token()
+        );
+        std::fs::write(&path, &content).unwrap();
+        assert!(authorized_key_from_private_file(&content, "fixture", None).is_err());
+        show_auth_key_command(&path, None, true, false).unwrap();
+        show_auth_key_command(&path, None, true, true).unwrap();
     }
 
     #[test]

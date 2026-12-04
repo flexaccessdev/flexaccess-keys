@@ -8,7 +8,7 @@ or newer (any non-end-of-life release).
 
 Usage:
   uv run flexaccess-keys.py generate-auth-key [COMMENT] [-o FILE [--force]] [--json]
-  uv run flexaccess-keys.py show-auth-key --private-key-file FILE [-c COMMENT] [--json]
+  uv run flexaccess-keys.py show-auth-key --private-key-file FILE [-c COMMENT | --fingerprint] [--json]
 
 `uv run` installs the `cryptography` dependency declared above into a
 throwaway environment. Without uv, run it with `python3` after
@@ -34,6 +34,7 @@ if sys.version_info < MIN_PYTHON:
 import argparse
 import base64
 import datetime
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -213,7 +214,13 @@ def show_auth_key(args):
             "ML-DSA-87 private key must be 43 base64url characters encoding 32 bytes"
         )
     seed = base64.urlsafe_b64decode(encoded + "=")
-    public = public_b64(private_key_from_seed(seed))
+    private_key = private_key_from_seed(seed)
+    public = public_b64(private_key)
+    if args.fingerprint:
+        raw = private_key.public_key().public_bytes_raw()
+        fingerprint = "SHA256:" + b64url(hashlib.sha256(raw).digest())
+        print(dump_json({"fingerprint": fingerprint}) if args.json else fingerprint)
+        return
 
     if args.comment is not None:
         comment = validate_comment(args.comment)
@@ -270,11 +277,20 @@ def parser():
         required=True,
         help="Path to the ML-DSA-87 authentication private key file",
     )
-    show.add_argument(
+    shown = show.add_mutually_exclusive_group()
+    shown.add_argument(
         "-c", "--comment", help="Replace the comment stored in the key file header"
     )
+    shown.add_argument(
+        "--fingerprint",
+        action="store_true",
+        help="Print the key's SHA256 fingerprint, which a peer pins, instead of the "
+        "authorized-key entry",
+    )
     show.add_argument(
-        "--json", action="store_true", help="Print the authorized-key entry as JSON"
+        "--json",
+        action="store_true",
+        help="Print the authorized-key entry (or fingerprint) as JSON",
     )
     show.set_defaults(run=show_auth_key)
     return root
