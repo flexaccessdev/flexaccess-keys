@@ -6,7 +6,7 @@ single file and a full alternative to the `flexaccess-keys` binary:
 
 | Script | Requires | Run with |
 | --- | --- | --- |
-| [`flexaccess-keys.mjs`](../scripts/flexaccess-keys.mjs) | Node.js 22, 24, or 26+ (built-in `node:crypto` only) | `node flexaccess-keys.mjs` |
+| [`flexaccess-keys.mjs`](../scripts/flexaccess-keys.mjs) | Node.js 24.6+ or 26+ (built-in `node:crypto` only) | `node flexaccess-keys.mjs` |
 | [`flexaccess-keys.py`](../scripts/flexaccess-keys.py) | Python 3.11+ and [`cryptography`](https://pypi.org/project/cryptography/) | `uv run flexaccess-keys.py` |
 
 Both have the binary's commands and flags, and they write the same
@@ -54,46 +54,53 @@ atomically. `--json` prints machine-readable output:
 
 ```bash
 node flexaccess-keys.mjs generate-auth-key "build server" --json
-# {"authorized_key":"ed25519-pub:... build server","private_key":"ed25519-sec:..."}
+# {"authorized_key":"mldsa87-pub:... build server","private_key":"mldsa87-sec:..."}
 ```
 
 Notes per script:
 
 - **Node.js:** needs no packages and runs on any platform Node supports,
-  including Windows.
+  including Windows. Node.js 22 has no ML-DSA, so it cannot run the script.
 - **Python:** the script declares its dependency inline
   ([PEP 723](https://peps.python.org/pep-0723/)), so `uv run` installs
   `cryptography` into a throwaway environment. Without
   [uv](https://docs.astral.sh/uv/), `pip install 'cryptography>=50.0.0'` and run
-  `python3 flexaccess-keys.py`.
+  `python3 flexaccess-keys.py`. ML-DSA needs a `cryptography` built with it, as
+  the PyPI wheels are; a distribution package linked against an older system
+  OpenSSL may not be, and the script says so.
 
 ## Doing it by hand
 
 Each recipe below makes the same tokens using only the underlying tools. Use
 one when you are building key generation into your own tooling and would rather
-not ship a script. Both tokens are exactly 32 raw bytes encoded as unpadded
-URL-safe base64 (`+` → `-`, `/` → `_`, trailing `=` removed); see
-[key-format.md](key-format.md) for the full format.
+not ship a script. The private token is the 32-byte FIPS 204 seed and the
+public token the 2592-byte public key, both as unpadded URL-safe base64 (`+` →
+`-`, `/` → `_`, trailing `=` removed); see [key-format.md](key-format.md) for
+the full format.
+
+Every recipe derives the public key the same way: wrap the seed in the 22-byte
+PKCS#8 header of an ML-DSA-87 key in seed form (RFC 9881) and let the tool
+expand it.
 
 ### OpenSSL
 
-Requires OpenSSL 1.1.1 or newer (Ed25519 support).
+Requires OpenSSL 3.5 or newer (ML-DSA support).
 
 #### Generate a key pair
 
+A random 32-byte seed is the private key; the public key is derived from it.
+The last 2592 bytes of the SubjectPublicKeyInfo DER are the raw public key.
+
 ```bash
-umask 077  # every file below, including client.pem, is created private
-openssl genpkey -algorithm ed25519 -out client.pem
-
-# The last 32 bytes of the PKCS#8 private DER are the raw seed; the last
-# 32 bytes of the SubjectPublicKeyInfo DER are the raw public key.
-seed=$(openssl pkey -in client.pem -outform DER | tail -c 32 \
-  | openssl base64 -A | tr '+/' '-_' | tr -d '=')
-pub=$(openssl pkey -in client.pem -pubout -outform DER | tail -c 32 \
-  | openssl base64 -A | tr '+/' '-_' | tr -d '=')
-
-echo "ed25519-sec:$seed"
-echo "ed25519-pub:$pub"
+umask 077  # the key file below is created private
+seed=$(openssl rand 32 | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+pub=$(
+  {
+    printf '\x30\x34\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x13\x04\x22\x80\x20'
+    printf '%s=' "$seed" | tr '_-' '/+' | openssl base64 -d -A
+  } | openssl pkey -inform DER -pubout -outform DER | tail -c 2592 \
+    | openssl base64 -A | tr '+/' '-_' | tr -d '='
+)
 ```
 
 To write a private-key file the tooling parses (only the token line is
@@ -102,50 +109,47 @@ redirection overwrites an existing file, so pick a path that is not in use:
 
 ```bash
 {
-  echo "# Ed25519 authentication key"
+  echo "# ML-DSA-87 authentication key"
   echo "# Created: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "# Public key: ed25519-pub:$pub alice laptop"
-  echo "ed25519-sec:$seed"
+  echo "# Public key: mldsa87-pub:$pub alice laptop"
+  echo "mldsa87-sec:$seed"
 } > client.key
-shred -u client.pem 2>/dev/null || rm -f client.pem
 ```
 
 #### Derive the public token from an existing private token
 
-The equivalent of `show-auth-key`: rebuild the PKCS#8 DER by prepending the
-fixed 16-byte Ed25519 header to the decoded seed, then let OpenSSL derive the
-public half. A 32-byte seed always encodes to 43 base64 characters, so exactly
-one `=` restores the padding for decoding.
+The equivalent of `show-auth-key`. A 32-byte seed always encodes to 43 base64
+characters, so exactly one `=` restores the padding for decoding.
 
 ```bash
-tok=$(grep -m 1 '^[[:space:]]*ed25519-sec:' client.key | tr -d '[:space:]')
+tok=$(grep -m 1 '^[[:space:]]*mldsa87-sec:' client.key | tr -d '[:space:]')
 pub=$(
   {
-    printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20'
-    printf '%s=' "${tok#ed25519-sec:}" | tr '_-' '/+' | openssl base64 -d -A
-  } | openssl pkey -inform DER -pubout -outform DER | tail -c 32 \
+    printf '\x30\x34\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x13\x04\x22\x80\x20'
+    printf '%s=' "${tok#mldsa87-sec:}" | tr '_-' '/+' | openssl base64 -d -A
+  } | openssl pkey -inform DER -pubout -outform DER | tail -c 2592 \
     | openssl base64 -A | tr '+/' '-_' | tr -d '='
 )
-echo "ed25519-pub:$pub"
+echo "mldsa87-pub:$pub"
 ```
 
 ### Node.js
 
-The built-in `node:crypto` module supports Ed25519 with no third-party
-packages, and its JWK export fields (`d` for the seed, `x` for
-the public key) are already unpadded URL-safe base64 — the token encoding.
-Use a Node.js release that still receives security updates (22, 24, or 26 or
-newer; 23 and 25 are end-of-life), as the `flexaccess-keys.mjs` script requires.
+The built-in `node:crypto` module supports ML-DSA from Node.js 24.6 with no
+third-party packages, and its JWK export fields (`priv` for the seed, `pub` for
+the public key) are already unpadded URL-safe base64 — the token encoding. Use
+Node.js 24.6 or newer, or 26 or newer (25 is end-of-life), as the
+`flexaccess-keys.mjs` script requires.
 
 #### Generate a key pair
 
 ```bash
 node -e '
 const { generateKeyPairSync } = require("node:crypto");
-const { privateKey } = generateKeyPairSync("ed25519");
+const { privateKey } = generateKeyPairSync("ml-dsa-87");
 const jwk = privateKey.export({ format: "jwk" });
-console.log("ed25519-sec:" + jwk.d);
-console.log("ed25519-pub:" + jwk.x);
+console.log("mldsa87-sec:" + jwk.priv);
+console.log("mldsa87-pub:" + jwk.pub);
 '
 ```
 
@@ -164,22 +168,22 @@ const tok = readFileSync("client.key", "utf8")
   .find((line) => line && !line.startsWith("#"));
 
 const der = Buffer.concat([
-  Buffer.from("302e020100300506032b657004220420", "hex"),
-  Buffer.from(tok.replace("ed25519-sec:", ""), "base64url"),
+  Buffer.from("3034020100300b060960864801650304031304228020", "hex"),
+  Buffer.from(tok.replace("mldsa87-sec:", ""), "base64url"),
 ]);
 const privateKey = createPrivateKey({ key: der, format: "der", type: "pkcs8" });
 const publicJwk = createPublicKey(privateKey).export({ format: "jwk" });
-console.log("ed25519-pub:" + publicJwk.x);
+console.log("mldsa87-pub:" + publicJwk.pub);
 ```
 
 ### Python
 
 Requires Python 3.11 or newer, the oldest release line that still receives
 security updates, and the
-[`cryptography`](https://pypi.org/project/cryptography/) package; the standard
-library alone cannot do Ed25519. With [uv](https://docs.astral.sh/uv/)
-the scripts below run in a throwaway environment without touching the system
-Python:
+[`cryptography`](https://pypi.org/project/cryptography/) package (50.0.0 or
+newer, built with ML-DSA as the PyPI wheels are); the standard library alone
+cannot do ML-DSA. With [uv](https://docs.astral.sh/uv/) the scripts below run
+in a throwaway environment without touching the system Python:
 
 ```bash
 uv run --with 'cryptography>=50.0.0' generate.py
@@ -199,24 +203,17 @@ Save as `generate.py`:
 
 ```python
 import base64
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+import secrets
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
 def token(prefix, raw):
     return prefix + base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
-private_key = Ed25519PrivateKey.generate()
-seed = private_key.private_bytes(
-    serialization.Encoding.Raw,
-    serialization.PrivateFormat.Raw,
-    serialization.NoEncryption(),
-)
-public = private_key.public_key().public_bytes(
-    serialization.Encoding.Raw, serialization.PublicFormat.Raw
-)
+seed = secrets.token_bytes(32)
+public = MLDSA87PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
 
-print(token("ed25519-sec:", seed))
-print(token("ed25519-pub:", public))
+print(token("mldsa87-sec:", seed))
+print(token("mldsa87-pub:", public))
 ```
 
 #### Derive the public token from an existing private token
@@ -225,8 +222,7 @@ Save as `derive.py` and run the same way:
 
 ```python
 import base64
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
 with open("client.key") as file:
     tok = next(
@@ -235,11 +231,9 @@ with open("client.key") as file:
         if line and not line.startswith("#")
     )
 
-seed = base64.urlsafe_b64decode(tok.removeprefix("ed25519-sec:") + "=")
-public = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(
-    serialization.Encoding.Raw, serialization.PublicFormat.Raw
-)
-print("ed25519-pub:" + base64.urlsafe_b64encode(public).decode().rstrip("="))
+seed = base64.urlsafe_b64decode(tok.removeprefix("mldsa87-sec:") + "=")
+public = MLDSA87PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+print("mldsa87-pub:" + base64.urlsafe_b64encode(public).decode().rstrip("="))
 ```
 
 ## Cross-checking
@@ -252,5 +246,5 @@ flexaccess-keys show-auth-key --private-key-file client.key
 ```
 
 Every tool prints the same entry for the same key file. The entry starts with
-the `ed25519-pub:` token, followed by the comment from the key file's
+the `mldsa87-pub:` token, followed by the comment from the key file's
 `# Public key:` header, if there is one.

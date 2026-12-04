@@ -1,9 +1,15 @@
-//! Shared Ed25519 authentication keys for FlexAccess applications.
+//! Shared ML-DSA-87 authentication keys for FlexAccess applications.
 //!
-//! This crate owns the app-independent `ed25519-sec:` / `ed25519-pub:` key
+//! This crate owns the app-independent `mldsa87-sec:` / `mldsa87-pub:` key
 //! format, key-file rendering, authorized-key parsing, and raw signing and
 //! verification. Applications remain responsible for their own
 //! domain-separated authentication transcripts and wire protocols.
+//!
+//! ML-DSA-87 (FIPS 204) is the CNSA 2.0 signature algorithm. The private key
+//! is stored as the 32-byte FIPS 204 key-generation seed, so a key file stays
+//! one short line; the 2592-byte public key and the 4627-byte signatures are
+//! the algorithm's fixed sizes. Signing and verification are AWS-LC's, through
+//! `aws-lc-rs`.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -13,16 +19,20 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::signature::{KeyPair, ML_DSA_87, ML_DSA_87_SIGNING, ParsedPublicKey, PqdsaKeyPair};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use zeroize::Zeroizing;
 
-pub const PRIVATE_KEY_PREFIX: &str = "ed25519-sec:";
-pub const PUBLIC_KEY_PREFIX: &str = "ed25519-pub:";
-pub const KEY_LENGTH: usize = 32;
-pub const SIGNATURE_LENGTH: usize = 64;
+pub const PRIVATE_KEY_PREFIX: &str = "mldsa87-sec:";
+pub const PUBLIC_KEY_PREFIX: &str = "mldsa87-pub:";
+/// The FIPS 204 key-generation seed a private key is stored as.
+pub const SEED_LENGTH: usize = 32;
+pub const PUBLIC_KEY_LENGTH: usize = 2592;
+pub const SIGNATURE_LENGTH: usize = 4627;
 
-pub type KeyBytes = [u8; KEY_LENGTH];
-pub type SignatureBytes = [u8; SIGNATURE_LENGTH];
+pub type Seed = [u8; SEED_LENGTH];
+pub type PublicKeyBytes = [u8; PUBLIC_KEY_LENGTH];
 
 #[derive(Debug)]
 pub enum Error {
@@ -78,41 +88,46 @@ impl std::error::Error for Error {
     }
 }
 
-/// A validated Ed25519 public key.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PublicKey(KeyBytes);
+/// A validated ML-DSA-87 public key.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct PublicKey(Box<PublicKeyBytes>);
 
 impl PublicKey {
-    pub fn from_bytes(bytes: KeyBytes) -> Result<Self> {
-        VerifyingKey::from_bytes(&bytes)
-            .map_err(|error| Error::Invalid(format!("Invalid Ed25519 public key: {error}")))?;
-        Ok(Self(bytes))
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let bytes: PublicKeyBytes = bytes.try_into().map_err(|_| {
+            Error::Invalid(format!(
+                "ML-DSA-87 public key must be {PUBLIC_KEY_LENGTH} bytes, got {}",
+                bytes.len()
+            ))
+        })?;
+        ParsedPublicKey::new(&ML_DSA_87, bytes)
+            .map_err(|error| Error::Invalid(format!("Invalid ML-DSA-87 public key: {error}")))?;
+        Ok(Self(Box::new(bytes)))
     }
 
-    pub fn as_bytes(&self) -> &KeyBytes {
+    pub fn as_bytes(&self) -> &PublicKeyBytes {
         &self.0
     }
 
-    pub fn to_bytes(self) -> KeyBytes {
-        self.0
+    pub fn to_token(&self) -> String {
+        format!("{PUBLIC_KEY_PREFIX}{}", BASE64.encode(self.as_bytes()))
     }
 
-    pub fn to_token(self) -> String {
-        format!("{PUBLIC_KEY_PREFIX}{}", BASE64.encode(self.0))
+    /// A short, stable name for the key in logs and UIs: `SHA256:` and the
+    /// unpadded base64url SHA-256 of the raw public key. The full token is
+    /// 3468 characters.
+    pub fn fingerprint(&self) -> String {
+        format!("SHA256:{}", BASE64.encode(digest(&SHA256, self.as_bytes())))
     }
 
-    /// Strictly verify an Ed25519 signature over an application-defined
+    /// Verify an ML-DSA-87 signature over an application-defined
     /// domain-separated message.
-    pub fn verify(self, message: &[u8], signature: &[u8]) -> bool {
-        let Ok(signature): std::result::Result<SignatureBytes, _> = signature.try_into() else {
+    pub fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
+        if signature.len() != SIGNATURE_LENGTH {
             return false;
-        };
-        let Ok(verifying_key) = VerifyingKey::from_bytes(&self.0) else {
-            return false;
-        };
-        verifying_key
-            .verify_strict(message, &Signature::from_bytes(&signature))
-            .is_ok()
+        }
+        ParsedPublicKey::new(&ML_DSA_87, self.as_bytes())
+            .is_ok_and(|key| key.verify_sig(message, signature).is_ok())
     }
 }
 
@@ -126,13 +141,7 @@ impl FromStr for PublicKey {
         let bytes = BASE64.decode(encoded).map_err(|error| {
             Error::Invalid(format!("Public key is not valid base64url: {error}"))
         })?;
-        let bytes: KeyBytes = bytes.try_into().map_err(|bytes: Vec<u8>| {
-            Error::Invalid(format!(
-                "Ed25519 public key must decode to {KEY_LENGTH} bytes, got {}",
-                bytes.len()
-            ))
-        })?;
-        Self::from_bytes(bytes)
+        Self::from_bytes(&bytes)
     }
 }
 
@@ -144,43 +153,69 @@ impl fmt::Display for PublicKey {
 
 impl fmt::Debug for PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("PublicKey").field(&self.to_token()).finish()
+        f.debug_tuple("PublicKey")
+            .field(&self.fingerprint())
+            .finish()
     }
 }
 
-/// An Ed25519 private signing key.
+/// An ML-DSA-87 private signing key, kept as its FIPS 204 seed.
 #[derive(Clone)]
-pub struct PrivateKey(SigningKey);
+pub struct PrivateKey {
+    seed: Zeroizing<Seed>,
+    key_pair: PqdsaKeyPair,
+}
 
 impl PrivateKey {
     pub fn generate() -> Result<Self> {
-        let mut seed = [0; KEY_LENGTH];
-        getrandom::fill(&mut seed).map_err(|error| {
+        let mut seed = Zeroizing::new([0; SEED_LENGTH]);
+        getrandom::fill(seed.as_mut()).map_err(|error| {
             Error::Invalid(format!(
-                "Failed to generate an Ed25519 private key: {error}"
+                "Failed to generate an ML-DSA-87 private key: {error}"
             ))
         })?;
-        Ok(Self::from_seed(seed))
+        Self::from_seed(&seed)
     }
 
-    pub fn from_seed(seed: KeyBytes) -> Self {
-        Self(SigningKey::from_bytes(&seed))
+    /// Expand a FIPS 204 key-generation seed. Every 32-byte seed is a valid
+    /// key; this fails only if AWS-LC itself does.
+    pub fn from_seed(seed: &Seed) -> Result<Self> {
+        let key_pair = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, seed).map_err(|error| {
+            Error::Invalid(format!("Failed to expand an ML-DSA-87 seed: {error}"))
+        })?;
+        Ok(Self {
+            seed: Zeroizing::new(*seed),
+            key_pair,
+        })
     }
 
-    pub fn seed(&self) -> KeyBytes {
-        self.0.to_bytes()
+    pub fn seed(&self) -> &Seed {
+        &self.seed
     }
 
     pub fn public_key(&self) -> PublicKey {
-        PublicKey(self.0.verifying_key().to_bytes())
+        let bytes: PublicKeyBytes = self
+            .key_pair
+            .public_key()
+            .as_ref()
+            .try_into()
+            .expect("AWS-LC returns a public key of the ML-DSA-87 length");
+        PublicKey(Box::new(bytes))
     }
 
     pub fn to_token(&self) -> String {
         format!("{PRIVATE_KEY_PREFIX}{}", BASE64.encode(self.seed()))
     }
 
-    pub fn sign(&self, message: &[u8]) -> SignatureBytes {
-        self.0.sign(message).to_bytes()
+    /// Sign an application-defined domain-separated message. The signature
+    /// is [`SIGNATURE_LENGTH`] bytes; signing is hedged (randomized), so two
+    /// signatures of one message differ.
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
+        let mut signature = vec![0; SIGNATURE_LENGTH];
+        self.key_pair
+            .sign(message, &mut signature)
+            .map_err(|error| Error::Invalid(format!("ML-DSA-87 signing failed: {error}")))?;
+        Ok(signature)
     }
 
     pub fn authorized_key(&self, comment: &str) -> Result<AuthorizedKey> {
@@ -191,7 +226,7 @@ impl PrivateKey {
     pub fn to_key_file(&self, comment: &str, created: SystemTime) -> Result<String> {
         let authorized_key = self.authorized_key(comment)?;
         Ok(format!(
-            "# Ed25519 authentication key\n\
+            "# ML-DSA-87 authentication key\n\
              # Created: {}\n\
              # Public key: {}\n\
              {}\n",
@@ -211,16 +246,16 @@ impl FromStr for PrivateKey {
                 "Private key must start with '{PRIVATE_KEY_PREFIX}'"
             ))
         })?;
-        let bytes = BASE64.decode(encoded).map_err(|error| {
+        let bytes = Zeroizing::new(BASE64.decode(encoded).map_err(|error| {
             Error::Invalid(format!("Private key is not valid base64url: {error}"))
-        })?;
-        let seed: KeyBytes = bytes.try_into().map_err(|bytes: Vec<u8>| {
+        })?);
+        let seed: &Seed = bytes.as_slice().try_into().map_err(|_| {
             Error::Invalid(format!(
-                "Ed25519 private key must decode to {KEY_LENGTH} bytes, got {}",
+                "ML-DSA-87 private key must decode to {SEED_LENGTH} bytes, got {}",
                 bytes.len()
             ))
         })?;
-        Ok(Self::from_seed(seed))
+        Self::from_seed(seed)
     }
 }
 
@@ -246,8 +281,8 @@ impl AuthorizedKey {
         })
     }
 
-    pub fn public_key(&self) -> PublicKey {
-        self.public_key
+    pub fn public_key(&self) -> &PublicKey {
+        &self.public_key
     }
 
     pub fn comment(&self) -> &str {
@@ -265,7 +300,7 @@ impl fmt::Display for AuthorizedKey {
     }
 }
 
-/// Ed25519 public keys accepted by an application, indexed by raw key bytes.
+/// ML-DSA-87 public keys accepted by an application, indexed by raw key bytes.
 #[derive(Clone, Default)]
 pub struct AuthorizedKeys {
     keys: HashMap<PublicKey, String>,
@@ -290,7 +325,7 @@ impl AuthorizedKeys {
 
     pub fn iter(&self) -> impl Iterator<Item = AuthorizedKey> + '_ {
         self.keys.iter().map(|(public_key, comment)| AuthorizedKey {
-            public_key: *public_key,
+            public_key: public_key.clone(),
             comment: comment.clone(),
         })
     }
@@ -392,12 +427,12 @@ pub fn authorized_key_from_private_file(
     let public_key = private_key.public_key();
     let comment = match comment {
         Some(comment) => validate_comment(comment)?.to_string(),
-        None => header_comment(content, public_key).unwrap_or_default(),
+        None => header_comment(content, &public_key).unwrap_or_default(),
     };
     AuthorizedKey::new(public_key, &comment)
 }
 
-fn header_comment(content: &str, public_key: PublicKey) -> Option<String> {
+fn header_comment(content: &str, public_key: &PublicKey) -> Option<String> {
     let public_key = public_key.to_token();
     content.lines().find_map(|line| {
         let header = line.trim().strip_prefix("# Public key:")?.trim_start();
@@ -579,12 +614,18 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
 
+    fn key(byte: u8) -> PrivateKey {
+        PrivateKey::from_seed(&[byte; SEED_LENGTH]).unwrap()
+    }
+
     #[test]
     fn private_and_public_tokens_round_trip() {
-        let private_key = PrivateKey::from_seed([42; KEY_LENGTH]);
+        let private_key = key(42);
         let private_token = private_key.to_token();
         let public_token = private_key.public_key().to_token();
 
+        assert_eq!(private_token.len(), PRIVATE_KEY_PREFIX.len() + 43);
+        assert_eq!(public_token.len(), PUBLIC_KEY_PREFIX.len() + 3456);
         assert_eq!(
             PrivateKey::from_str(&private_token).unwrap().to_token(),
             private_token
@@ -595,36 +636,46 @@ mod tests {
         );
     }
 
+    /// The seed expands to the key the other FIPS 204 implementations derive
+    /// (Python `cryptography` and Node.js, which the key scripts use).
     #[test]
-    fn signatures_are_strict_and_app_defined() {
-        let private_key = PrivateKey::from_seed([42; KEY_LENGTH]);
-        let signature = private_key.sign(b"app-domain\0message");
-
-        assert!(
-            private_key
-                .public_key()
-                .verify(b"app-domain\0message", &signature)
-        );
-        assert!(
-            !private_key
-                .public_key()
-                .verify(b"other-domain\0message", &signature)
-        );
-        assert!(
-            !private_key
-                .public_key()
-                .verify(b"app-domain\0message", &signature[..63])
+    fn seed_expansion_matches_other_implementations() {
+        assert_eq!(
+            key(42).public_key().fingerprint(),
+            "SHA256:1DEo-oqMeFwdRMnn21ONv53Yj-bIrZEaNEvOwQF8bVQ"
         );
     }
 
     #[test]
+    fn signatures_are_app_defined() {
+        let private_key = key(42);
+        let public_key = private_key.public_key();
+        let signature = private_key.sign(b"app-domain\0message").unwrap();
+
+        assert_eq!(signature.len(), SIGNATURE_LENGTH);
+        assert!(public_key.verify(b"app-domain\0message", &signature));
+        assert!(!public_key.verify(b"other-domain\0message", &signature));
+        assert!(!public_key.verify(b"app-domain\0message", &signature[..SIGNATURE_LENGTH - 1]));
+        assert!(
+            !key(43)
+                .public_key()
+                .verify(b"app-domain\0message", &signature)
+        );
+
+        let mut tampered = signature.clone();
+        tampered[0] ^= 1;
+        assert!(!public_key.verify(b"app-domain\0message", &tampered));
+    }
+
+    #[test]
     fn key_file_and_authorized_keys_round_trip() {
-        let private_key = PrivateKey::from_seed([42; KEY_LENGTH]);
+        let private_key = key(42);
         let file = private_key.to_key_file("alice laptop", UNIX_EPOCH).unwrap();
         let parsed = parse_private_key(&file, "fixture").unwrap();
         let entry = authorized_key_from_private_file(&file, "fixture", None).unwrap();
         let authorized = parse_authorized_keys(&entry.to_string(), "fixture").unwrap();
 
+        assert!(file.starts_with("# ML-DSA-87 authentication key\n"));
         assert_eq!(parsed.to_token(), private_key.to_token());
         assert_eq!(entry.comment(), "alice laptop");
         assert_eq!(
@@ -635,8 +686,8 @@ mod tests {
 
     #[test]
     fn authorized_keys_accept_whitespace_and_comments() {
-        let a = PrivateKey::from_seed([1; KEY_LENGTH]);
-        let b = PrivateKey::from_seed([2; KEY_LENGTH]);
+        let a = key(1);
+        let b = key(2);
         let content = format!(
             "  # clients\n\n{}\n\t{}   bob workstation  \n",
             a.public_key(),
@@ -651,21 +702,38 @@ mod tests {
 
     #[test]
     fn rejects_invalid_material_and_multiline_comments() {
-        assert!(PrivateKey::from_str("ed25519-sec:!!!").is_err());
-        assert!(PublicKey::from_str("ed25519-pub:AA").is_err());
+        assert!(PrivateKey::from_str("mldsa87-sec:!!!").is_err());
+        assert!(PrivateKey::from_str("mldsa87-sec:AA").is_err());
+        assert!(PublicKey::from_str("mldsa87-pub:AA").is_err());
+        // Another algorithm's tokens are not keys of this format.
+        assert!(PrivateKey::from_str(&format!("ed25519-sec:{}", BASE64.encode([0; 32]))).is_err());
         assert!(
-            PrivateKey::generate()
-                .unwrap()
-                .authorized_key("alice\nbob")
-                .is_err()
+            PublicKey::from_str(&key(1).public_key().to_token().replacen(
+                PUBLIC_KEY_PREFIX,
+                "ed25519-pub:",
+                1
+            ))
+            .is_err()
         );
-        assert!(parse_private_key("ed25519-sec:AA\ned25519-sec:AA", "fixture").is_err());
+        assert!(key(1).authorized_key("alice\nbob").is_err());
+        assert!(parse_private_key("mldsa87-sec:AA\nmldsa87-sec:AA", "fixture").is_err());
+    }
+
+    #[test]
+    fn debug_shows_neither_the_secret_nor_the_full_public_key() {
+        let private_key = key(42);
+        let public_key = private_key.public_key();
+        assert_eq!(format!("{private_key:?}"), "PrivateKey([REDACTED])");
+        assert_eq!(
+            format!("{public_key:?}"),
+            format!("PublicKey({:?})", public_key.fingerprint())
+        );
     }
 
     #[test]
     fn stale_public_header_does_not_supply_a_comment() {
-        let private_key = PrivateKey::from_seed([42; KEY_LENGTH]);
-        let other = PrivateKey::from_seed([43; KEY_LENGTH]);
+        let private_key = key(42);
+        let other = key(43);
         let content = format!(
             "# Public key: {} wrong comment\n{}\n",
             other.public_key(),
@@ -673,7 +741,7 @@ mod tests {
         );
         let entry = authorized_key_from_private_file(&content, "fixture", None).unwrap();
 
-        assert_eq!(entry.public_key(), private_key.public_key());
+        assert_eq!(entry.public_key(), &private_key.public_key());
         assert_eq!(entry.comment(), "");
     }
 

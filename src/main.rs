@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(name = "flexaccess-keys")]
 #[command(version)]
-#[command(about = "Manage shared FlexAccess Ed25519 authentication keys")]
+#[command(about = "Manage shared FlexAccess ML-DSA-87 authentication keys")]
 struct Args {
     #[command(subcommand)]
     command: Command,
@@ -13,7 +13,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Generate an Ed25519 authentication private key
+    /// Generate an ML-DSA-87 authentication private key
     GenerateAuthKey {
         /// Comment appended to the authorized-key entry
         comment: Option<String>,
@@ -33,7 +33,7 @@ enum Command {
 
     /// Derive an authorized-key entry from a private key file
     ShowAuthKey {
-        /// Path to the Ed25519 authentication private key file
+        /// Path to the ML-DSA-87 authentication private key file
         #[arg(long)]
         private_key_file: PathBuf,
 
