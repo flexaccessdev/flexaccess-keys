@@ -168,7 +168,7 @@ impl fmt::Debug for PublicKey {
 const FINGERPRINT_LENGTH: usize = 48;
 
 /// The SHA-384 of a raw ML-DSA-87 public key, written `SHA384:` and 64
-/// unpadded base64url characters. SHA-384 is the CNSA 2.0 hash, and pinning a
+/// unpadded base64url characters. SHA-384 is a CNSA 2.0 hash, and pinning a
 /// fingerprint is as strong as pinning the key itself: its second-preimage
 /// resistance holds against quantum attackers too, so a peer that presents
 /// its full key can be checked against the 71-character fingerprint a person
