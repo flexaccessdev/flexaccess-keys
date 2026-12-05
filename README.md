@@ -88,12 +88,12 @@ Install a specific release:
 
 ```bash
 # Linux/macOS
-curl -sSL https://flexaccessdev.github.io/flexaccess-keys/install.sh | bash -s v0.0.4
+curl -sSL https://flexaccessdev.github.io/flexaccess-keys/install.sh | bash -s v0.0.5
 ```
 
 ```powershell
 # Windows
-& ([scriptblock]::Create((irm https://flexaccessdev.github.io/flexaccess-keys/install.ps1))) v0.0.4
+& ([scriptblock]::Create((irm https://flexaccessdev.github.io/flexaccess-keys/install.ps1))) v0.0.5
 ```
 
 By default the installer pulls the latest stable release. Use `--prerelease`
@@ -189,14 +189,13 @@ mode.
 
 ## Library
 
-Before the first tagged release, consumers can use the Git repository directly:
+The crate is not on crates.io; depend on the Git repository, pinned to a
+release tag:
 
 ```toml
 [dependencies]
-flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", default-features = false }
+flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", tag = "v0.0.5", default-features = false }
 ```
-
-Add a `rev` for reproducible builds.
 
 ### Features
 
@@ -231,11 +230,15 @@ the default library feature set remains empty.
 
 ## Consumers
 
-- [tunnel-rs](https://github.com/flexaccessdev/tunnel-rs) uses this crate for
-  client authentication key management while retaining its own challenge
-  transcript.
-- [flextunnel](https://github.com/flexaccessdev/flextunnel) is the planned
-  phase-2 consumer.
+- [flexaccess-iroh](https://github.com/flexaccessdev/flexaccess-iroh) builds
+  its mutual, session-bound ML-DSA-87 authentication transcript on this crate
+  and re-exports it, so its consumers parse, sign and verify keys with the
+  version the transcript uses.
+- [ezvpn](https://github.com/flexaccessdev/ezvpn),
+  [flextunnel](https://github.com/flexaccessdev/flextunnel) and
+  [tunnel-rs](https://github.com/flexaccessdev/tunnel-rs) authenticate both
+  ends with keys in this format through flexaccess-iroh, each with its own
+  domain-separation context.
 
 ## License
 
