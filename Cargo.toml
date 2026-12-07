@@ -1,6 +1,6 @@
 [package]
 name = "flexaccess-keys"
-version = "0.0.5"
+version = "0.0.6"
 edition = "2024"
 description = "Shared ML-DSA-87 authentication key format and tooling for FlexAccess applications"
 license = "MIT"

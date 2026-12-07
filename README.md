@@ -114,12 +114,12 @@ Install a specific release:
 
 ```bash
 # Linux/macOS
-curl -sSL https://flexaccessdev.github.io/flexaccess-keys/install.sh | bash -s v0.0.5
+curl -sSL https://flexaccessdev.github.io/flexaccess-keys/install.sh | bash -s v0.0.6
 ```
 
 ```powershell
 # Windows
-& ([scriptblock]::Create((irm https://flexaccessdev.github.io/flexaccess-keys/install.ps1))) v0.0.5
+& ([scriptblock]::Create((irm https://flexaccessdev.github.io/flexaccess-keys/install.ps1))) v0.0.6
 ```
 
 By default the installer pulls the latest stable release. Use `--prerelease`
@@ -241,7 +241,7 @@ release tag:
 
 ```toml
 [dependencies]
-flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", tag = "v0.0.5", default-features = false }
+flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", tag = "v0.0.6", default-features = false }
 ```
 
 ### Features
