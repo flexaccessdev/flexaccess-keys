@@ -54,8 +54,10 @@ The same in PowerShell (Windows PowerShell 5.1 or PowerShell 7):
 
 ```powershell
 node flexaccess-keys.mjs generate-auth-key --output client.key
-if ($LASTEXITCODE -eq 0) { $entry = node flexaccess-keys.mjs show-auth-key --private-key-file client.key }
-if ($LASTEXITCODE -eq 0) { Add-Content -Path authorized_keys -Value "`n$entry" }
+if ($?) {
+  $entry = node flexaccess-keys.mjs show-auth-key --private-key-file client.key
+  if ($?) { Add-Content -Path authorized_keys -Value "`n$entry" }
+}
 ```
 
 Print the server fingerprint a client pins to authenticate a server holding a

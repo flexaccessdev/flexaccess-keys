@@ -178,8 +178,10 @@ available. The commands above are for Bash; in PowerShell (Windows PowerShell
 
 ```powershell
 node flexaccess-keys.mjs generate-auth-key --output client.key
-if ($LASTEXITCODE -eq 0) { $entry = node flexaccess-keys.mjs show-auth-key --private-key-file client.key }
-if ($LASTEXITCODE -eq 0) { Add-Content -Path authorized_keys -Value "`n$entry" }
+if ($?) {
+  $entry = node flexaccess-keys.mjs show-auth-key --private-key-file client.key
+  if ($?) { Add-Content -Path authorized_keys -Value "`n$entry" }
+}
 ```
 
 For Python, replace `node flexaccess-keys.mjs` with `uv run flexaccess-keys.py`.
