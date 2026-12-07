@@ -7,7 +7,8 @@ for generating keys.
 This repository is the canonical home for:
 
 - the app-independent `mldsa87-sec:` private-key and `mldsa87-pub:` public-key
-  tokens, and `SHA384:` fingerprints;
+  tokens, `mldsa87-sha384:` authorized-keys entries and `SHA384:` server
+  fingerprints;
 - generated private-key files and SSH-like authorized-keys entries;
 - key generation, parsing, derivation, raw signing, and verification;
 - common `generate-auth-key` and `show-auth-key` command behavior, provided by
@@ -23,45 +24,55 @@ the library only signs or verifies the bytes supplied by that consumer.
 consumers must not reimplement the format. Keys are ML-DSA-87 (FIPS 204), the
 CNSA 2.0 signature algorithm; there is no other algorithm. Both tokens are
 unpadded URL-safe base64: the private token is the 32-byte FIPS 204 seed, the
-public token the 2592-byte public key. A public key's fingerprint is
-`SHA384:` and the base64url SHA-384 of the key:
+public token the 2592-byte public key:
 
 ```text
 mldsa87-sec:<private seed>
 mldsa87-pub:<public key>
-SHA384:<fingerprint>
 ```
 
 The 3468-character public token is for programs: a peer sends it on the wire
-with its signature. People handle the 71-character fingerprint instead. A
-generated private-key file holds the fingerprint and the private token, each
-on a line of its own so either can be copied by selecting its line:
+with its signature. People name a key by the base64url SHA-384 of its public
+key instead, with a prefix for each role so that one is refused where the
+other belongs:
+
+```text
+mldsa87-sha384:<hash>    an authorized-keys entry: a server lists its clients
+SHA384:<hash>            a server fingerprint: a client pins its server
+```
+
+A key has no role of its own, so a generated private-key file holds both,
+each on a line of its own so any value can be copied by selecting its line:
 
 ```text
 # ML-DSA-87 authentication key
 # Created: 2026-12-03T19:00:00Z
 #
-# Fingerprint: to authorize this key, add this line to a server's
+# Authorized-keys entry: to authorize this key, add this line to a server's
 # authorized-keys file, optionally followed by a space and a comment naming
-# the key (such as "alice laptop"). To pin this key, use the fingerprint.
-SHA384:<fingerprint>
+# the key (such as "alice laptop").
+mldsa87-sha384:<hash>
+#
+# Server fingerprint: if this is a server's key, its clients pin this line.
+SHA384:<hash>
 #
 # Private key, keep secret:
 mldsa87-sec:<private seed>
 ```
 
-An authorized-keys document contains one fingerprint per line, optionally
-followed by a comment naming the key. Blank lines and `#` comments are
-ignored:
+An authorized-keys document contains one `mldsa87-sha384:` entry per line,
+optionally followed by a comment naming the key. Blank lines and `#` comments
+are ignored:
 
 ```text
-SHA384:<fingerprint> alice laptop
-SHA384:<fingerprint> build server
-SHA384:<fingerprint>
+mldsa87-sha384:<hash> alice laptop
+mldsa87-sha384:<hash> build server
+mldsa87-sha384:<hash>
 ```
 
-A peer presents its full public key; an application accepts it when the key's
-fingerprint is listed and the peer's signature verifies under that key.
+A peer presents its full public key; an application accepts it when the key
+is listed (or, for a server, matches the pinned fingerprint) and the peer's
+signature verifies under that key.
 
 Private key files created with `--output` use mode `0600` on Unix.
 
@@ -171,34 +182,40 @@ The examples below use the binary. They work unchanged with any of the scripts:
 replace `flexaccess-keys` with `node flexaccess-keys.mjs` or
 `uv run flexaccess-keys.py`.
 
-Generate a private key and print its fingerprint:
+Generate a private key and print its authorized-keys entry:
 
 ```bash
 flexaccess-keys generate-auth-key --output client.key
 flexaccess-keys show-auth-key --private-key-file client.key
-# SHA384:...
+# mldsa87-sha384:...
 
 # Authorize the key on a server, with an optional comment naming it
 echo "$(flexaccess-keys show-auth-key --private-key-file client.key) alice laptop" \
   >> authorized_keys
 
+# The server fingerprint a client pins to authenticate a server holding this key
+flexaccess-keys show-auth-key --private-key-file server.key --fingerprint
+# SHA384:...
+
 # Structured generation for automation
 flexaccess-keys generate-auth-key --json
-# {"fingerprint":"SHA384:...","private_key":"mldsa87-sec:..."}
+# {"authorized_key":"mldsa87-sha384:...","fingerprint":"SHA384:...","private_key":"mldsa87-sec:..."}
 ```
 
 Like `age-keygen`, `generate-auth-key` writes a self-describing private-key file
-to stdout by default, with the key's fingerprint on its own line above the
-private token. Use `--output client.key` to create the private-key file with
-mode `0600` on Unix instead; add `--force` to replace an existing file.
-Successful generation writes nothing to stderr. `--json` writes the fingerprint
-and private-key token to stdout as one JSON object without creating a file.
+to stdout by default, with the key's authorized-keys entry and server
+fingerprint each on its own line above the private token. Use
+`--output client.key` to create the private-key file with mode `0600` on Unix
+instead; add `--force` to replace an existing file. Successful generation
+writes nothing to stderr. `--json` writes the authorized-keys entry, server
+fingerprint and private-key token to stdout as one JSON object without creating
+a file.
 
-`show-auth-key` derives the key's `SHA384:` fingerprint from the private key
-and writes it to stdout (`.fingerprint` with `--json`). The fingerprint serves
-both directions: a client's goes in a server's authorized-keys file, and a
-server's goes to its clients, which pin it to authenticate the server. Stderr
-is reserved for errors in every mode.
+`show-auth-key` derives the key's `mldsa87-sha384:` authorized-keys entry from
+the private key and writes it to stdout (`.authorized_key` with `--json`).
+`--fingerprint` prints the key's `SHA384:` server fingerprint instead
+(`.fingerprint` with `--json`): a server's operator hands it to clients, which
+pin it to authenticate the server. Stderr is reserved for errors in every mode.
 
 ## Library
 
@@ -232,10 +249,10 @@ The primary API consists of:
 - `PrivateKey`: generate, parse, serialize, derive a public key, and sign an
   application-defined message;
 - `PublicKey`: parse, serialize, fingerprint, and verify a signature;
-- `Fingerprint`: parse and display a `SHA384:` fingerprint, and check whether
-  it names a given public key;
-- `AuthorizedKey` and `AuthorizedKeys`: authorized-keys entries (a
-  fingerprint and a comment), parsing, and lookup by public key;
+- `Fingerprint`: a public key's SHA-384; parse and display it as a `SHA384:`
+  server fingerprint, and check whether it names a given public key;
+- `AuthorizedKey` and `AuthorizedKeys`: `mldsa87-sha384:` authorized-keys
+  entries (a hash and a comment), parsing, and lookup by public key;
 - private-key and authorized-key file loaders;
 - shared implementations of the two CLI operations.
 

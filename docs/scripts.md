@@ -14,7 +14,7 @@ key-file format:
 
 ```text
 generate-auth-key [-o FILE [--force]] [--json]
-show-auth-key --private-key-file FILE [--json]
+show-auth-key --private-key-file FILE [--fingerprint] [--json]
 ```
 
 So a key made by either script can be read by the binary, by the Rust library,
@@ -40,17 +40,21 @@ short; read the one you use before generating keys with it.
 
 ## Usage
 
-Write a private key file with mode `0600` and print its fingerprint:
+Write a private key file with mode `0600` and append its authorized-keys entry
+to a server's authorized-keys file (a space and a comment naming the key may
+follow it):
 
 ```bash
 node flexaccess-keys.mjs generate-auth-key --output client.key
-node flexaccess-keys.mjs show-auth-key --private-key-file client.key
-# SHA384:...
+node flexaccess-keys.mjs show-auth-key --private-key-file client.key >> authorized_keys
 ```
 
-The fingerprint is the key's authorized-keys entry: append it to a server's
-authorized-keys file, optionally followed by a space and a comment naming the
-key. A server's fingerprint is also what its clients pin.
+Print the server fingerprint a client pins to authenticate a server holding a
+key:
+
+```bash
+node flexaccess-keys.mjs show-auth-key --private-key-file server.key --fingerprint
+```
 
 Swap `node flexaccess-keys.mjs` for `uv run flexaccess-keys.py`; nothing else
 changes. Without `--output`, the key file goes to stdout. `--output` refuses to
@@ -59,7 +63,7 @@ atomically. `--json` prints machine-readable output:
 
 ```bash
 node flexaccess-keys.mjs generate-auth-key --json
-# {"fingerprint":"SHA384:...","private_key":"mldsa87-sec:..."}
+# {"authorized_key":"mldsa87-sha384:...","fingerprint":"SHA384:...","private_key":"mldsa87-sec:..."}
 ```
 
 Notes per script:
@@ -76,13 +80,14 @@ Notes per script:
 
 ## Doing it by hand
 
-Each recipe below makes the same private token and fingerprint using only the
-underlying tools. Use one when you are building key generation into your own
-tooling and would rather not ship a script. The private token is the 32-byte
-FIPS 204 seed, as unpadded URL-safe base64 (`+` → `-`, `/` → `_`, trailing `=`
-removed); the fingerprint is `SHA384:` and the SHA-384 of the 2592-byte public
-key, encoded the same way. See [key-format.md](key-format.md) for the full
-format.
+Each recipe below makes the same private token, authorized-keys entry and
+server fingerprint using only the underlying tools. Use one when you are
+building key generation into your own tooling and would rather not ship a
+script. The private token is the 32-byte FIPS 204 seed, as unpadded URL-safe
+base64 (`+` → `-`, `/` → `_`, trailing `=` removed). The SHA-384 of the
+2592-byte public key, encoded the same way, follows `mldsa87-sha384:` in the
+authorized-keys entry and `SHA384:` in the server fingerprint. See
+[key-format.md](key-format.md) for the full format.
 
 Every recipe derives the public key the same way: wrap the seed in the 22-byte
 PKCS#8 header of an ML-DSA-87 key in seed form (RFC 9881) and let the tool
@@ -95,13 +100,13 @@ Requires OpenSSL 3.5 or newer (ML-DSA support).
 #### Generate a key
 
 A random 32-byte seed is the private key. The last 2592 bytes of the
-SubjectPublicKeyInfo DER derived from it are the raw public key, which the
-fingerprint hashes.
+SubjectPublicKeyInfo DER derived from it are the raw public key, which is
+hashed.
 
 ```bash
 umask 077  # the key file below is created private
 seed=$(openssl rand 32 | openssl base64 -A | tr '+/' '-_' | tr -d '=')
-fingerprint=SHA384:$(
+hash=$(
   {
     printf '\x30\x34\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x13\x04\x22\x80\x20'
     printf '%s=' "$seed" | tr '_-' '/+' | openssl base64 -d -A
@@ -111,7 +116,7 @@ fingerprint=SHA384:$(
 ```
 
 To write a private-key file the tooling parses (only the private token line is
-required; the `#` lines and the fingerprint line are optional). Unlike the
+required; the `#` lines and both hash lines are optional). Unlike the
 binary, the `>` redirection overwrites an existing file, so pick a path that is
 not in use:
 
@@ -119,26 +124,29 @@ not in use:
 {
   echo "# ML-DSA-87 authentication key"
   echo "# Created: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "$fingerprint"
+  echo "mldsa87-sha384:$hash"
+  echo "SHA384:$hash"
   echo "mldsa87-sec:$seed"
 } > client.key
 ```
 
-#### Derive the fingerprint from an existing private token
+#### Derive the hash from an existing private token
 
-The equivalent of `show-auth-key`. A 32-byte seed always encodes to 43 base64
+The equivalent of `show-auth-key` (and, with `SHA384:`, of its
+`--fingerprint`). A 32-byte seed always encodes to 43 base64
 characters, so exactly one `=` restores the padding for decoding.
 
 ```bash
 tok=$(grep -m 1 '^[[:space:]]*mldsa87-sec:' client.key | tr -d '[:space:]')
-fingerprint=SHA384:$(
+hash=$(
   {
     printf '\x30\x34\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x13\x04\x22\x80\x20'
     printf '%s=' "${tok#mldsa87-sec:}" | tr '_-' '/+' | openssl base64 -d -A
   } | openssl pkey -inform DER -pubout -outform DER | tail -c 2592 \
     | openssl dgst -sha384 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '='
 )
-echo "$fingerprint"
+echo "mldsa87-sha384:$hash"
+echo "SHA384:$hash"
 ```
 
 ### Node.js
@@ -156,13 +164,16 @@ node -e '
 const { createHash, generateKeyPairSync } = require("node:crypto");
 const { privateKey } = generateKeyPairSync("ml-dsa-87");
 const jwk = privateKey.export({ format: "jwk" });
-const hash = createHash("sha384").update(Buffer.from(jwk.pub, "base64url"));
-console.log("SHA384:" + hash.digest("base64url"));
+const hash = createHash("sha384")
+  .update(Buffer.from(jwk.pub, "base64url"))
+  .digest("base64url");
+console.log("mldsa87-sha384:" + hash);
+console.log("SHA384:" + hash);
 console.log("mldsa87-sec:" + jwk.priv);
 '
 ```
 
-#### Derive the fingerprint from an existing private token
+#### Derive the hash from an existing private token
 
 As with OpenSSL, rebuild the PKCS#8 DER around the decoded seed and let the
 platform derive the public half:
@@ -182,8 +193,11 @@ const der = Buffer.concat([
 ]);
 const privateKey = createPrivateKey({ key: der, format: "der", type: "pkcs8" });
 const publicJwk = createPublicKey(privateKey).export({ format: "jwk" });
-const hash = createHash("sha384").update(Buffer.from(publicJwk.pub, "base64url"));
-console.log("SHA384:" + hash.digest("base64url"));
+const hash = createHash("sha384")
+  .update(Buffer.from(publicJwk.pub, "base64url"))
+  .digest("base64url");
+console.log("mldsa87-sha384:" + hash);
+console.log("SHA384:" + hash);
 ```
 
 ### Python
@@ -223,11 +237,13 @@ def b64url(raw):
 seed = secrets.token_bytes(32)
 public = MLDSA87PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
 
-print("SHA384:" + b64url(hashlib.sha384(public).digest()))
+digest = b64url(hashlib.sha384(public).digest())
+print("mldsa87-sha384:" + digest)
+print("SHA384:" + digest)
 print("mldsa87-sec:" + b64url(seed))
 ```
 
-#### Derive the fingerprint from an existing private token
+#### Derive the hash from an existing private token
 
 Save as `derive.py` and run the same way:
 
@@ -241,8 +257,9 @@ with open("client.key") as file:
 
 seed = base64.urlsafe_b64decode(tok.removeprefix("mldsa87-sec:") + "=")
 public = MLDSA87PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
-digest = hashlib.sha384(public).digest()
-print("SHA384:" + base64.urlsafe_b64encode(digest).decode().rstrip("="))
+digest = base64.urlsafe_b64encode(hashlib.sha384(public).digest()).decode().rstrip("=")
+print("mldsa87-sha384:" + digest)
+print("SHA384:" + digest)
 ```
 
 ## Cross-checking
@@ -254,4 +271,5 @@ node flexaccess-keys.mjs show-auth-key --private-key-file client.key
 flexaccess-keys show-auth-key --private-key-file client.key
 ```
 
-Every tool prints the same `SHA384:` fingerprint for the same key file.
+Every tool prints the same `mldsa87-sha384:` entry (and, with `--fingerprint`,
+the same `SHA384:` server fingerprint) for the same key file.

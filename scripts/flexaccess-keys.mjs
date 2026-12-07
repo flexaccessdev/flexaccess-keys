@@ -5,7 +5,7 @@
 //
 // Usage:
 //   node flexaccess-keys.mjs generate-auth-key [-o FILE [--force]] [--json]
-//   node flexaccess-keys.mjs show-auth-key --private-key-file FILE [--json]
+//   node flexaccess-keys.mjs show-auth-key --private-key-file FILE [--fingerprint] [--json]
 //
 // Commands, flags, and output match the flexaccess-keys binary; see
 // https://github.com/flexaccessdev/flexaccess-keys/blob/main/docs/key-format.md
@@ -35,29 +35,33 @@ const MIN_NODE = [24, 6];
 const EOL_NODE_MAJORS = new Set([25]);
 
 const PRIVATE_PREFIX = "mldsa87-sec:";
+const AUTHORIZED_KEY_PREFIX = "mldsa87-sha384:";
 const FINGERPRINT_PREFIX = "SHA384:";
 // PKCS#8 for an ML-DSA-87 key in seed form (RFC 9881): the 32-byte seed follows.
 const PKCS8_HEADER = Buffer.from("3034020100300b0609608648016503040313042280" + "20", "hex");
 // 32 bytes encode to 43 characters; the last one carries two zero bits.
 const KEY_B64URL = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 // A SHA-384 hash is 48 bytes, which encode to exactly 64 characters.
-const FINGERPRINT_B64URL = /^[A-Za-z0-9_-]{64}$/;
+const HASH_B64URL = /^[A-Za-z0-9_-]{64}$/;
 
 const USAGE = `Manage shared FlexAccess ML-DSA-87 authentication keys (requires Node.js 24.6+ or 26+)
 
 Usage:
   flexaccess-keys.mjs generate-auth-key [-o FILE [--force]] [--json]
-  flexaccess-keys.mjs show-auth-key --private-key-file FILE [--json]
+  flexaccess-keys.mjs show-auth-key --private-key-file FILE [--fingerprint] [--json]
 
 generate-auth-key: generate an ML-DSA-87 authentication private key
   -o, --output FILE    Path where the private key file is saved ("-" means stdout)
       --force          Overwrite an existing output file
-      --json           Print the fingerprint and private key as JSON
+      --json           Print the authorized-keys entry, server fingerprint and
+                       private key as JSON
 
-show-auth-key: print a private key file's fingerprint: its authorized-keys
-entry, and what a peer pins
+show-auth-key: print a private key file's authorized-keys entry, which a server lists
       --private-key-file FILE  Path to the ML-DSA-87 authentication private key file
-      --json                   Print the fingerprint as JSON
+      --fingerprint            Print the key's server fingerprint, which clients
+                               pin, instead of its authorized-keys entry
+      --json                   Print the authorized-keys entry (or server
+                               fingerprint) as JSON
 `;
 
 class CliError extends Error {}
@@ -73,20 +77,31 @@ function expandTilde(path) {
   return path;
 }
 
-function fingerprintOf(publicB64) {
-  const hash = createHash("sha384").update(Buffer.from(publicB64, "base64url"));
-  return FINGERPRINT_PREFIX + hash.digest("base64url");
+// The SHA-384 of the raw public key, written two ways: after
+// AUTHORIZED_KEY_PREFIX as the entry a server lists, and after
+// FINGERPRINT_PREFIX as the server fingerprint clients pin.
+function keyIds(publicB64) {
+  const hash = createHash("sha384")
+    .update(Buffer.from(publicB64, "base64url"))
+    .digest("base64url");
+  return {
+    authorizedKey: AUTHORIZED_KEY_PREFIX + hash,
+    fingerprint: FINGERPRINT_PREFIX + hash,
+  };
 }
 
-function keyFile(created, fingerprint, seed) {
+function keyFile(created, ids, seed) {
   return (
     "# ML-DSA-87 authentication key\n" +
     `# Created: ${rfc3339Utc(created)}\n` +
     "#\n" +
-    "# Fingerprint: to authorize this key, add this line to a server's\n" +
+    "# Authorized-keys entry: to authorize this key, add this line to a server's\n" +
     "# authorized-keys file, optionally followed by a space and a comment naming\n" +
-    '# the key (such as "alice laptop"). To pin this key, use the fingerprint.\n' +
-    `${fingerprint}\n` +
+    '# the key (such as "alice laptop").\n' +
+    `${ids.authorizedKey}\n` +
+    "#\n" +
+    "# Server fingerprint: if this is a server's key, its clients pin this line.\n" +
+    `${ids.fingerprint}\n` +
     "#\n" +
     "# Private key, keep secret:\n" +
     `${PRIVATE_PREFIX}${seed}\n`
@@ -173,14 +188,20 @@ function generateAuthKey(args) {
   // already unpadded base64url, the token encoding.
   const { privateKey } = generateKeyPairSync("ml-dsa-87");
   const { priv: seed, pub: publicB64 } = privateKey.export({ format: "jwk" });
-  const fingerprint = fingerprintOf(publicB64);
+  const ids = keyIds(publicB64);
 
   if (values.json) {
-    console.log(JSON.stringify({ fingerprint, private_key: PRIVATE_PREFIX + seed }));
+    console.log(
+      JSON.stringify({
+        authorized_key: ids.authorizedKey,
+        fingerprint: ids.fingerprint,
+        private_key: PRIVATE_PREFIX + seed,
+      }),
+    );
     return;
   }
 
-  const content = keyFile(new Date(), fingerprint, seed);
+  const content = keyFile(new Date(), ids, seed);
   if (values.output === undefined || values.output === "-") {
     process.stdout.write(content);
   } else {
@@ -191,6 +212,7 @@ function generateAuthKey(args) {
 function showAuthKey(args) {
   const { values, positionals } = parse(args, {
     "private-key-file": { type: "string" },
+    fingerprint: { type: "boolean" },
     json: { type: "boolean" },
     help: { type: "boolean", short: "h" },
   });
@@ -220,17 +242,22 @@ function showAuthKey(args) {
     new CliError(`Invalid authentication private key in ${path}: ${message}`);
 
   // Besides `#` lines and blank lines, a key file holds exactly one private
-  // key line and at most one fingerprint line, in either order.
-  const found = { "private key": undefined, fingerprint: undefined };
+  // key line and at most one authorized-key line and one fingerprint line, in
+  // any order.
+  const kinds = [
+    [PRIVATE_PREFIX, "private key"],
+    [AUTHORIZED_KEY_PREFIX, "authorized-keys entry"],
+    [FINGERPRINT_PREFIX, "server fingerprint"],
+  ];
+  const found = {};
   for (const line of content.split("\n").map(trim)) {
     if (!line || line.startsWith("#")) continue;
     // Never echo an unrecognized line: it may be a mangled secret.
-    let kind;
-    if (line.startsWith(PRIVATE_PREFIX)) kind = "private key";
-    else if (line.startsWith(FINGERPRINT_PREFIX)) kind = "fingerprint";
-    else {
+    const kind = kinds.find(([prefix]) => line.startsWith(prefix))?.[1];
+    if (kind === undefined) {
       throw invalid(
-        `a line is neither a '${PRIVATE_PREFIX}' private key nor a ` +
+        `a line is none of a '${PRIVATE_PREFIX}' private key, a ` +
+          `'${AUTHORIZED_KEY_PREFIX}' authorized-keys entry or a ` +
           `'${FINGERPRINT_PREFIX}' fingerprint`,
       );
     }
@@ -245,25 +272,33 @@ function showAuthKey(args) {
   if (!KEY_B64URL.test(seed)) {
     throw invalid("ML-DSA-87 private key must be 43 base64url characters encoding 32 bytes");
   }
-  const fingerprint = fingerprintOf(derivePublic(seed));
+  const ids = keyIds(derivePublic(seed));
 
-  const fingerprintLine = found.fingerprint;
-  if (fingerprintLine !== undefined) {
-    if (hasWhitespace(fingerprintLine)) {
-      throw invalid("the fingerprint line must hold only the fingerprint");
+  const checks = [
+    ["authorized-keys entry", AUTHORIZED_KEY_PREFIX, "Authorized key", ids.authorizedKey],
+    ["server fingerprint", FINGERPRINT_PREFIX, "Key fingerprint", ids.fingerprint],
+  ];
+  for (const [kind, prefix, what, expected] of checks) {
+    const line = found[kind];
+    if (line === undefined) continue;
+    if (hasWhitespace(line)) throw invalid(`the ${kind} line must hold nothing else`);
+    if (!HASH_B64URL.test(line.slice(prefix.length))) {
+      throw invalid(`${what} must be 64 base64url characters encoding 48 bytes`);
     }
-    if (!FINGERPRINT_B64URL.test(fingerprintLine.slice(FINGERPRINT_PREFIX.length))) {
-      throw invalid("Key fingerprint must be 64 base64url characters encoding 48 bytes");
-    }
-    if (fingerprintLine !== fingerprint) {
+    if (line !== expected) {
       throw invalid(
-        `fingerprint line ${fingerprintLine} does not match the private key, whose ` +
-          `fingerprint is ${fingerprint}`,
+        `${kind} line ${line} does not match the private key, whose ${kind} is ${expected}`,
       );
     }
   }
 
-  console.log(values.json ? JSON.stringify({ fingerprint }) : fingerprint);
+  if (values.fingerprint) {
+    console.log(values.json ? JSON.stringify({ fingerprint: ids.fingerprint }) : ids.fingerprint);
+  } else {
+    console.log(
+      values.json ? JSON.stringify({ authorized_key: ids.authorizedKey }) : ids.authorizedKey,
+    );
+  }
 }
 
 function main(argv) {

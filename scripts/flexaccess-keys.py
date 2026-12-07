@@ -8,7 +8,7 @@ or newer (any non-end-of-life release).
 
 Usage:
   uv run flexaccess-keys.py generate-auth-key [-o FILE [--force]] [--json]
-  uv run flexaccess-keys.py show-auth-key --private-key-file FILE [--json]
+  uv run flexaccess-keys.py show-auth-key --private-key-file FILE [--fingerprint] [--json]
 
 `uv run` installs the `cryptography` dependency declared above into a
 throwaway environment. Without uv, run it with `python3` after
@@ -70,11 +70,12 @@ from cryptography.exceptions import UnsupportedAlgorithm  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey  # noqa: E402
 
 PRIVATE_PREFIX = "mldsa87-sec:"
+AUTHORIZED_KEY_PREFIX = "mldsa87-sha384:"
 FINGERPRINT_PREFIX = "SHA384:"
 # 32 bytes encode to 43 characters; the last one carries two zero bits.
 KEY_B64URL = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
 # A SHA-384 hash is 48 bytes, which encode to exactly 64 characters.
-FINGERPRINT_B64URL = re.compile(r"[A-Za-z0-9_-]{64}")
+HASH_B64URL = re.compile(r"[A-Za-z0-9_-]{64}")
 
 
 class CliError(Exception):
@@ -85,9 +86,13 @@ def b64url(raw):
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def fingerprint_of(private_key):
+def key_ids(private_key):
+    """The SHA-384 of the raw public key, written two ways: after
+    AUTHORIZED_KEY_PREFIX as the entry a server lists, and after
+    FINGERPRINT_PREFIX as the server fingerprint clients pin."""
     raw = private_key.public_key().public_bytes_raw()
-    return FINGERPRINT_PREFIX + b64url(hashlib.sha384(raw).digest())
+    digest = b64url(hashlib.sha384(raw).digest())
+    return AUTHORIZED_KEY_PREFIX + digest, FINGERPRINT_PREFIX + digest
 
 
 def private_key_from_seed(seed):
@@ -102,14 +107,17 @@ def private_key_from_seed(seed):
         )
 
 
-def key_file(created, fingerprint, private_token):
+def key_file(created, authorized_key, fingerprint, private_token):
     return (
         "# ML-DSA-87 authentication key\n"
         f"# Created: {created}\n"
         "#\n"
-        "# Fingerprint: to authorize this key, add this line to a server's\n"
+        "# Authorized-keys entry: to authorize this key, add this line to a server's\n"
         "# authorized-keys file, optionally followed by a space and a comment naming\n"
-        '# the key (such as "alice laptop"). To pin this key, use the fingerprint.\n'
+        '# the key (such as "alice laptop").\n'
+        f"{authorized_key}\n"
+        "#\n"
+        "# Server fingerprint: if this is a server's key, its clients pin this line.\n"
         f"{fingerprint}\n"
         "#\n"
         "# Private key, keep secret:\n"
@@ -166,14 +174,22 @@ def generate_auth_key(args):
     seed = secrets.token_bytes(32)
     private_key = private_key_from_seed(seed)
     private_token = PRIVATE_PREFIX + b64url(seed)
-    fingerprint = fingerprint_of(private_key)
+    authorized_key, fingerprint = key_ids(private_key)
 
     if args.json:
-        print(dump_json({"fingerprint": fingerprint, "private_key": private_token}))
+        print(
+            dump_json(
+                {
+                    "authorized_key": authorized_key,
+                    "fingerprint": fingerprint,
+                    "private_key": private_token,
+                }
+            )
+        )
         return
 
     created = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    content = key_file(created, fingerprint, private_token)
+    content = key_file(created, authorized_key, fingerprint, private_token)
     if args.output is None or args.output == "-":
         sys.stdout.write(content)
     else:
@@ -197,21 +213,25 @@ def show_auth_key(args):
         return CliError(f"Invalid authentication private key in {path}: {message}")
 
     # Besides `#` lines and blank lines, a key file holds exactly one private
-    # key line and at most one fingerprint line, in either order. Split on LF
-    # only (like the reference parser) so a stray CR stays inside its line and
-    # is rejected, rather than silently starting a new line.
+    # key line and at most one authorized-key line and one fingerprint line,
+    # in any order. Split on LF only (like the reference parser) so a stray CR
+    # stays inside its line and is rejected, rather than silently starting a
+    # new line.
+    kinds = (
+        (PRIVATE_PREFIX, "private key"),
+        (AUTHORIZED_KEY_PREFIX, "authorized-keys entry"),
+        (FINGERPRINT_PREFIX, "server fingerprint"),
+    )
     found = {}
     for line in (line.strip() for line in content.split("\n")):
         if not line or line.startswith("#"):
             continue
         # Never echo an unrecognized line: it may be a mangled secret.
-        if line.startswith(PRIVATE_PREFIX):
-            kind = "private key"
-        elif line.startswith(FINGERPRINT_PREFIX):
-            kind = "fingerprint"
-        else:
+        kind = next((kind for prefix, kind in kinds if line.startswith(prefix)), None)
+        if kind is None:
             raise invalid(
-                f"a line is neither a '{PRIVATE_PREFIX}' private key nor a "
+                f"a line is none of a '{PRIVATE_PREFIX}' private key, a "
+                f"'{AUTHORIZED_KEY_PREFIX}' authorized-keys entry or a "
                 f"'{FINGERPRINT_PREFIX}' fingerprint"
             )
         if kind in found:
@@ -225,21 +245,30 @@ def show_auth_key(args):
     if not KEY_B64URL.fullmatch(encoded):
         raise invalid("ML-DSA-87 private key must be 43 base64url characters encoding 32 bytes")
     seed = base64.urlsafe_b64decode(encoded + "=")
-    fingerprint = fingerprint_of(private_key_from_seed(seed))
+    authorized_key, fingerprint = key_ids(private_key_from_seed(seed))
 
-    fingerprint_line = found.get("fingerprint")
-    if fingerprint_line is not None:
-        if any(char.isspace() for char in fingerprint_line):
-            raise invalid("the fingerprint line must hold only the fingerprint")
-        if not FINGERPRINT_B64URL.fullmatch(fingerprint_line[len(FINGERPRINT_PREFIX):]):
-            raise invalid("Key fingerprint must be 64 base64url characters encoding 48 bytes")
-        if fingerprint_line != fingerprint:
+    checks = (
+        ("authorized-keys entry", AUTHORIZED_KEY_PREFIX, "Authorized key", authorized_key),
+        ("server fingerprint", FINGERPRINT_PREFIX, "Key fingerprint", fingerprint),
+    )
+    for kind, prefix, what, expected in checks:
+        line = found.get(kind)
+        if line is None:
+            continue
+        if any(char.isspace() for char in line):
+            raise invalid(f"the {kind} line must hold nothing else")
+        if not HASH_B64URL.fullmatch(line[len(prefix):]):
+            raise invalid(f"{what} must be 64 base64url characters encoding 48 bytes")
+        if line != expected:
             raise invalid(
-                f"fingerprint line {fingerprint_line} does not match the private key, "
-                f"whose fingerprint is {fingerprint}"
+                f"{kind} line {line} does not match the private key, whose {kind} is "
+                f"{expected}"
             )
 
-    print(dump_json({"fingerprint": fingerprint}) if args.json else fingerprint)
+    if args.fingerprint:
+        print(dump_json({"fingerprint": fingerprint}) if args.json else fingerprint)
+    else:
+        print(dump_json({"authorized_key": authorized_key}) if args.json else authorized_key)
 
 
 def parser():
@@ -259,7 +288,7 @@ def parser():
     output.add_argument(
         "--json",
         action="store_true",
-        help="Print the fingerprint and private key as JSON",
+        help="Print the authorized-keys entry, server fingerprint and private key as JSON",
     )
     generate.add_argument(
         "--force", action="store_true", help="Overwrite an existing output file"
@@ -268,8 +297,7 @@ def parser():
 
     show = commands.add_parser(
         "show-auth-key",
-        help="Print a private key file's fingerprint: its authorized-keys entry, and what "
-        "a peer pins",
+        help="Print a private key file's authorized-keys entry, which a server lists",
     )
     show.add_argument(
         "--private-key-file",
@@ -277,9 +305,15 @@ def parser():
         help="Path to the ML-DSA-87 authentication private key file",
     )
     show.add_argument(
+        "--fingerprint",
+        action="store_true",
+        help="Print the key's server fingerprint, which clients pin, instead of its "
+        "authorized-keys entry",
+    )
+    show.add_argument(
         "--json",
         action="store_true",
-        help="Print the fingerprint as JSON",
+        help="Print the authorized-keys entry (or server fingerprint) as JSON",
     )
     show.set_defaults(run=show_auth_key)
     return root

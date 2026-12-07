@@ -23,19 +23,24 @@ enum Command {
         #[arg(long, requires = "output")]
         force: bool,
 
-        /// Print the fingerprint and private key as JSON
+        /// Print the authorized-keys entry, server fingerprint and private key
+        /// as JSON
         #[arg(long)]
         json: bool,
     },
 
-    /// Print a private key file's fingerprint: its authorized-keys entry, and
-    /// what a peer pins
+    /// Print a private key file's authorized-keys entry, which a server lists
     ShowAuthKey {
         /// Path to the ML-DSA-87 authentication private key file
         #[arg(long)]
         private_key_file: PathBuf,
 
-        /// Print the fingerprint as JSON
+        /// Print the key's server fingerprint, which clients pin, instead of
+        /// its authorized-keys entry
+        #[arg(long)]
+        fingerprint: bool,
+
+        /// Print the authorized-keys entry (or server fingerprint) as JSON
         #[arg(long)]
         json: bool,
     },
@@ -74,7 +79,12 @@ fn main() -> flexaccess_keys::Result<()> {
         ),
         Command::ShowAuthKey {
             private_key_file,
+            fingerprint,
             json,
-        } => flexaccess_keys::show_auth_key_command(&expand_tilde(private_key_file), json),
+        } => flexaccess_keys::show_auth_key_command(
+            &expand_tilde(private_key_file),
+            fingerprint,
+            json,
+        ),
     }
 }

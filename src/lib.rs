@@ -31,8 +31,13 @@ pub const SEED_LENGTH: usize = 32;
 pub const PUBLIC_KEY_LENGTH: usize = 2592;
 pub const SIGNATURE_LENGTH: usize = 4627;
 
-/// The prefix of a public key's [`Fingerprint`].
+/// The prefix of a public key's [`Fingerprint`] as a server fingerprint,
+/// which clients pin.
 pub const FINGERPRINT_PREFIX: &str = "SHA384:";
+/// The prefix of a public key's [`Fingerprint`] as an [`AuthorizedKey`]
+/// entry, which a server lists. It differs from [`FINGERPRINT_PREFIX`] so that
+/// neither can be pasted in place of the other.
+pub const AUTHORIZED_KEY_PREFIX: &str = "mldsa87-sha384:";
 
 pub type Seed = [u8; SEED_LENGTH];
 pub type PublicKeyBytes = [u8; PUBLIC_KEY_LENGTH];
@@ -183,25 +188,38 @@ impl Fingerprint {
     }
 }
 
-impl FromStr for Fingerprint {
-    type Err = Error;
-
-    fn from_str(text: &str) -> Result<Self> {
-        let encoded = text.strip_prefix(FINGERPRINT_PREFIX).ok_or_else(|| {
-            Error::Invalid(format!(
-                "Key fingerprint must start with '{FINGERPRINT_PREFIX}'"
-            ))
-        })?;
-        let bytes = BASE64.decode(encoded).map_err(|error| {
-            Error::Invalid(format!("Key fingerprint is not valid base64url: {error}"))
-        })?;
+impl Fingerprint {
+    /// Decode the SHA-384 after `prefix`; `what` names the text in errors.
+    fn decode(text: &str, prefix: &str, what: &str) -> Result<Self> {
+        let encoded = text
+            .strip_prefix(prefix)
+            .ok_or_else(|| Error::Invalid(format!("{what} must start with '{prefix}'")))?;
+        let bytes = BASE64
+            .decode(encoded)
+            .map_err(|error| Error::Invalid(format!("{what} is not valid base64url: {error}")))?;
         let hash = bytes.try_into().map_err(|bytes: Vec<u8>| {
             Error::Invalid(format!(
-                "Key fingerprint must decode to {FINGERPRINT_LENGTH} bytes, got {}",
+                "{what} must decode to {FINGERPRINT_LENGTH} bytes, got {}",
                 bytes.len()
             ))
         })?;
         Ok(Self(hash))
+    }
+}
+
+/// Parse a server fingerprint, `SHA384:` and the hash. An authorized-keys
+/// entry naming the same key is refused: it is for a server to list.
+impl FromStr for Fingerprint {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        if text.starts_with(AUTHORIZED_KEY_PREFIX) {
+            return Err(Error::Invalid(format!(
+                "'{AUTHORIZED_KEY_PREFIX}' starts an authorized-keys entry, which a server \
+                 lists; a server fingerprint starts with '{FINGERPRINT_PREFIX}'"
+            )));
+        }
+        Self::decode(text, FINGERPRINT_PREFIX, "Key fingerprint")
     }
 }
 
@@ -278,22 +296,28 @@ impl PrivateKey {
         Ok(signature)
     }
 
-    /// Render the canonical key file: the key's fingerprint and its private
-    /// token, each on a line of its own, with `#` lines explaining them.
+    /// Render the canonical key file: the key's authorized-keys entry, its
+    /// server fingerprint and its private token, each on a line of its own,
+    /// with `#` lines explaining them.
     pub fn to_key_file(&self, created: SystemTime) -> String {
+        let fingerprint = self.public_key().fingerprint();
         format!(
             "# ML-DSA-87 authentication key\n\
              # Created: {}\n\
              #\n\
-             # Fingerprint: to authorize this key, add this line to a server's\n\
+             # Authorized-keys entry: to authorize this key, add this line to a server's\n\
              # authorized-keys file, optionally followed by a space and a comment naming\n\
-             # the key (such as \"alice laptop\"). To pin this key, use the fingerprint.\n\
+             # the key (such as \"alice laptop\").\n\
+             {}\n\
+             #\n\
+             # Server fingerprint: if this is a server's key, its clients pin this line.\n\
              {}\n\
              #\n\
              # Private key, keep secret:\n\
              {}\n",
             rfc3339_utc(created),
-            self.public_key().fingerprint(),
+            AuthorizedKey::from(fingerprint),
+            fingerprint,
             self.to_token()
         )
     }
@@ -327,8 +351,9 @@ impl fmt::Debug for PrivateKey {
     }
 }
 
-/// An authorized-keys entry: a key's [`Fingerprint`] plus an optional
-/// comment that names the key for people.
+/// An authorized-keys entry: a key's [`Fingerprint`], written after
+/// [`AUTHORIZED_KEY_PREFIX`], plus an optional comment that names the key for
+/// people.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizedKey {
     fingerprint: Fingerprint,
@@ -353,9 +378,35 @@ impl AuthorizedKey {
     }
 }
 
+/// The entry with no comment.
+impl From<Fingerprint> for AuthorizedKey {
+    fn from(fingerprint: Fingerprint) -> Self {
+        Self {
+            fingerprint,
+            comment: String::new(),
+        }
+    }
+}
+
+/// Parse an entry's key, [`AUTHORIZED_KEY_PREFIX`] and the hash. A server
+/// fingerprint naming the same key is refused: it is for clients to pin.
+fn parse_authorized_key_id(text: &str) -> Result<Fingerprint> {
+    if text.starts_with(FINGERPRINT_PREFIX) {
+        return Err(Error::Invalid(format!(
+            "'{FINGERPRINT_PREFIX}' starts a server fingerprint, which clients pin; an \
+             authorized-keys entry starts with '{AUTHORIZED_KEY_PREFIX}'"
+        )));
+    }
+    Fingerprint::decode(text, AUTHORIZED_KEY_PREFIX, "Authorized key")
+}
+
 impl fmt::Display for AuthorizedKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.fingerprint)?;
+        write!(
+            f,
+            "{AUTHORIZED_KEY_PREFIX}{}",
+            BASE64.encode(self.fingerprint.0)
+        )?;
         if !self.comment.is_empty() {
             write!(f, " {}", self.comment)?;
         }
@@ -409,8 +460,9 @@ impl fmt::Debug for AuthorizedKeys {
 
 /// Parse a bare private-key token or a complete key file. Besides `#` lines
 /// and blank lines, a file holds exactly one `mldsa87-sec:` line and at most
-/// one `SHA384:` line, which must be the bare fingerprint of that private
-/// key's public key.
+/// one `mldsa87-sha384:` authorized-keys line and one `SHA384:` fingerprint
+/// line, each of which must name that private key's public key and nothing
+/// else.
 pub fn parse_private_key(content: &str, origin: &str) -> Result<PrivateKey> {
     let invalid = |message: String| {
         Error::Invalid(format!(
@@ -418,6 +470,7 @@ pub fn parse_private_key(content: &str, origin: &str) -> Result<PrivateKey> {
         ))
     };
     let mut private_key_line = None;
+    let mut authorized_key_line = None;
     let mut fingerprint_line = None;
     for line in content.lines() {
         let line = line.trim();
@@ -427,11 +480,14 @@ pub fn parse_private_key(content: &str, origin: &str) -> Result<PrivateKey> {
         // Never echo an unrecognized line: it may be a mangled secret.
         let (slot, kind) = if line.starts_with(PRIVATE_KEY_PREFIX) {
             (&mut private_key_line, "private key")
+        } else if line.starts_with(AUTHORIZED_KEY_PREFIX) {
+            (&mut authorized_key_line, "authorized-keys entry")
         } else if line.starts_with(FINGERPRINT_PREFIX) {
-            (&mut fingerprint_line, "fingerprint")
+            (&mut fingerprint_line, "server fingerprint")
         } else {
             return Err(invalid(format!(
-                "a line is neither a '{PRIVATE_KEY_PREFIX}' private key nor a \
+                "a line is none of a '{PRIVATE_KEY_PREFIX}' private key, a \
+                 '{AUTHORIZED_KEY_PREFIX}' authorized-keys entry or a \
                  '{FINGERPRINT_PREFIX}' fingerprint"
             )));
         };
@@ -444,22 +500,37 @@ pub fn parse_private_key(content: &str, origin: &str) -> Result<PrivateKey> {
     })?;
     let private_key =
         PrivateKey::from_str(private_key_line).map_err(|error| invalid(error.to_string()))?;
-    if let Some(line) = fingerprint_line {
+    let derived = private_key.public_key().fingerprint();
+    // Each hash line must be bare and name the derived key.
+    let check = |line: Option<&str>,
+                 kind: &str,
+                 parse: fn(&str) -> Result<Fingerprint>,
+                 expected: String| {
+        let Some(line) = line else { return Ok(()) };
         if line.contains(char::is_whitespace) {
-            return Err(invalid(
-                "the fingerprint line must hold only the fingerprint".to_string(),
-            ));
+            return Err(invalid(format!("the {kind} line must hold nothing else")));
         }
-        let fingerprint =
-            Fingerprint::from_str(line).map_err(|error| invalid(error.to_string()))?;
-        let derived = private_key.public_key().fingerprint();
-        if fingerprint != derived {
+        let parsed = parse(line).map_err(|error| invalid(error.to_string()))?;
+        if parsed != derived {
             return Err(invalid(format!(
-                "fingerprint line {fingerprint} does not match the private key, whose \
-                 fingerprint is {derived}"
+                "{kind} line {line} does not match the private key, whose {kind} is \
+                 {expected}"
             )));
         }
-    }
+        Ok(())
+    };
+    check(
+        authorized_key_line,
+        "authorized-keys entry",
+        parse_authorized_key_id,
+        AuthorizedKey::from(derived).to_string(),
+    )?;
+    check(
+        fingerprint_line,
+        "server fingerprint",
+        Fingerprint::from_str,
+        derived.to_string(),
+    )?;
     Ok(private_key)
 }
 
@@ -474,7 +545,8 @@ pub fn load_private_key(path: &Path) -> Result<PrivateKey> {
 
 /// Parse an authorized-keys document. Blank lines and lines whose first
 /// non-whitespace character is `#` are ignored. The first whitespace-delimited
-/// field is the key's `SHA384:` fingerprint; the rest is its optional comment.
+/// field is the key's `mldsa87-sha384:` entry; the rest is its optional
+/// comment.
 pub fn parse_authorized_keys(content: &str, origin: &str) -> Result<AuthorizedKeys> {
     let mut keys = HashMap::new();
     for (index, line) in content.lines().enumerate() {
@@ -488,9 +560,9 @@ pub fn parse_authorized_keys(content: &str, origin: &str) -> Result<AuthorizedKe
                 "Invalid authorized key at {origin}:{line_number}: {error}"
             ))
         };
-        let fingerprint_end = line.find(char::is_whitespace).unwrap_or(line.len());
-        let (fingerprint, comment) = line.split_at(fingerprint_end);
-        let fingerprint = Fingerprint::from_str(fingerprint).map_err(invalid)?;
+        let key_end = line.find(char::is_whitespace).unwrap_or(line.len());
+        let (key, comment) = line.split_at(key_end);
+        let fingerprint = parse_authorized_key_id(key).map_err(invalid)?;
         let authorized_key = AuthorizedKey::new(fingerprint, comment).map_err(invalid)?;
         keys.insert(authorized_key.fingerprint, authorized_key.comment);
     }
@@ -591,10 +663,12 @@ fn write_and_sync(file: &mut std::fs::File, content: &str) -> std::io::Result<()
 pub fn generate_auth_key_command(output: Option<&Path>, force: bool, json: bool) -> Result<()> {
     let private_key = PrivateKey::generate()?;
     if json {
+        let fingerprint = private_key.public_key().fingerprint();
         println!(
             "{}",
             serde_json::json!({
-                "fingerprint": private_key.public_key().fingerprint().to_string(),
+                "authorized_key": AuthorizedKey::from(fingerprint).to_string(),
+                "fingerprint": fingerprint.to_string(),
                 "private_key": private_key.to_token(),
             })
         );
@@ -611,18 +685,20 @@ pub fn generate_auth_key_command(output: Option<&Path>, force: bool, json: bool)
 }
 
 /// Shared implementation for application and standalone `show-auth-key`
-/// commands: print the [`Fingerprint`] of a private key file's public key,
-/// which is both its authorized-keys entry and what a peer pins.
+/// commands: print a private key file's authorized-keys entry, which a server
+/// lists, or with `fingerprint` its server fingerprint, which clients pin.
 #[cfg(feature = "commands")]
-pub fn show_auth_key_command(path: &Path, json: bool) -> Result<()> {
-    let fingerprint = load_private_key(path)?
-        .public_key()
-        .fingerprint()
-        .to_string();
-    if json {
-        println!("{}", serde_json::json!({ "fingerprint": fingerprint }));
+pub fn show_auth_key_command(path: &Path, fingerprint: bool, json: bool) -> Result<()> {
+    let key = load_private_key(path)?.public_key().fingerprint();
+    let (field, value) = if fingerprint {
+        ("fingerprint", key.to_string())
     } else {
-        println!("{fingerprint}");
+        ("authorized_key", AuthorizedKey::from(key).to_string())
+    };
+    if json {
+        println!("{}", serde_json::json!({ field: value }));
+    } else {
+        println!("{value}");
     }
     Ok(())
 }
@@ -768,10 +844,35 @@ mod tests {
         assert!(!public_key.verify(b"app-domain\0message", &tampered));
     }
 
+    /// The authorized-keys entry and the server fingerprint carry the same
+    /// hash, but each prefix is refused where the other belongs.
     #[test]
-    fn key_file_round_trips_and_its_fingerprint_line_is_an_entry() {
+    fn authorized_key_and_fingerprint_prefixes_are_not_interchangeable() {
+        let fingerprint = key(42).public_key().fingerprint();
+        let entry = AuthorizedKey::from(fingerprint).to_string();
+        let encoded = fingerprint
+            .to_string()
+            .strip_prefix(FINGERPRINT_PREFIX)
+            .unwrap()
+            .to_string();
+
+        assert_eq!(entry, format!("{AUTHORIZED_KEY_PREFIX}{encoded}"));
+        assert_eq!(parse_authorized_key_id(&entry).unwrap(), fingerprint);
+
+        let error = entry.parse::<Fingerprint>().unwrap_err().to_string();
+        assert!(error.contains("authorized-keys entry"), "{error}");
+        let error = parse_authorized_keys(&fingerprint.to_string(), "fixture")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("fixture:1"), "{error}");
+        assert!(error.contains("server fingerprint"), "{error}");
+    }
+
+    #[test]
+    fn key_file_round_trips_and_its_entry_line_is_an_entry() {
         let private_key = key(42);
         let fingerprint = private_key.public_key().fingerprint();
+        let entry = AuthorizedKey::from(fingerprint);
         let file = private_key.to_key_file(UNIX_EPOCH);
 
         assert_eq!(
@@ -780,9 +881,12 @@ mod tests {
                 "# ML-DSA-87 authentication key\n\
                  # Created: 1970-01-01T00:00:00Z\n\
                  #\n\
-                 # Fingerprint: to authorize this key, add this line to a server's\n\
+                 # Authorized-keys entry: to authorize this key, add this line to a server's\n\
                  # authorized-keys file, optionally followed by a space and a comment naming\n\
-                 # the key (such as \"alice laptop\"). To pin this key, use the fingerprint.\n\
+                 # the key (such as \"alice laptop\").\n\
+                 {entry}\n\
+                 #\n\
+                 # Server fingerprint: if this is a server's key, its clients pin this line.\n\
                  {fingerprint}\n\
                  #\n\
                  # Private key, keep secret:\n\
@@ -795,25 +899,34 @@ mod tests {
             private_key.to_token()
         );
 
-        let entry = file
+        let line = file
             .lines()
-            .find(|line| line.starts_with(FINGERPRINT_PREFIX))
+            .find(|line| line.starts_with(AUTHORIZED_KEY_PREFIX))
             .unwrap();
-        let authorized =
-            parse_authorized_keys(&format!("{entry} alice laptop"), "fixture").unwrap();
+        let authorized = parse_authorized_keys(&format!("{line} alice laptop"), "fixture").unwrap();
         assert_eq!(
             authorized.comment(&private_key.public_key()),
             Some("alice laptop")
         );
+        let pin = file
+            .lines()
+            .find(|line| line.starts_with(FINGERPRINT_PREFIX))
+            .unwrap();
+        assert!(
+            pin.parse::<Fingerprint>()
+                .unwrap()
+                .matches(&private_key.public_key())
+        );
     }
 
     #[test]
-    fn key_file_lines_may_come_in_either_order() {
+    fn key_file_lines_may_come_in_any_order() {
         let private_key = key(42);
+        let fingerprint = private_key.public_key().fingerprint();
         let content = format!(
-            "{}\n{}\n",
+            "{fingerprint}\n{}\n{}\n",
             private_key.to_token(),
-            private_key.public_key().fingerprint()
+            AuthorizedKey::from(fingerprint)
         );
         assert_eq!(
             parse_private_key(&content, "fixture").unwrap().to_token(),
@@ -822,25 +935,29 @@ mod tests {
     }
 
     #[test]
-    fn key_file_rejects_a_stale_or_annotated_fingerprint_line() {
+    fn key_file_rejects_stale_annotated_or_repeated_lines() {
         let private_key = key(42);
+        let token = private_key.to_token();
         let fingerprint = private_key.public_key().fingerprint();
-        let stale = format!(
-            "{}\n{}\n",
-            key(43).public_key().fingerprint(),
-            private_key.to_token()
-        );
-        let error = parse_private_key(&stale, "fixture")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("does not match"), "{error}");
-        assert!(error.contains(&fingerprint.to_string()), "{error}");
+        let entry = AuthorizedKey::from(fingerprint);
+        let other = key(43).public_key().fingerprint();
 
-        let annotated = format!("{fingerprint} alice laptop\n{}\n", private_key.to_token());
-        assert!(parse_private_key(&annotated, "fixture").is_err());
-
-        let twice = format!("{fingerprint}\n{fingerprint}\n{}\n", private_key.to_token());
-        assert!(parse_private_key(&twice, "fixture").is_err());
+        for (stale, expected) in [
+            (AuthorizedKey::from(other).to_string(), entry.to_string()),
+            (other.to_string(), fingerprint.to_string()),
+        ] {
+            let error = parse_private_key(&format!("{stale}\n{token}\n"), "fixture")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("does not match"), "{error}");
+            assert!(error.contains(&expected), "{error}");
+        }
+        for line in [entry.to_string(), fingerprint.to_string()] {
+            let annotated = format!("{line} alice laptop\n{token}\n");
+            assert!(parse_private_key(&annotated, "fixture").is_err());
+            let twice = format!("{line}\n{line}\n{token}\n");
+            assert!(parse_private_key(&twice, "fixture").is_err());
+        }
     }
 
     /// An unrecognized line is refused without echoing it: it may be a
@@ -857,7 +974,7 @@ mod tests {
             let error = parse_private_key(&content, "fixture")
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("neither"), "{error}");
+            assert!(error.contains("none of"), "{error}");
             assert!(!error.contains(seed), "{error}");
         }
     }
@@ -868,8 +985,8 @@ mod tests {
         let b = key(2);
         let content = format!(
             "  # clients\n\n{}\n\t{}   bob workstation  \n",
-            a.public_key().fingerprint(),
-            b.public_key().fingerprint()
+            AuthorizedKey::from(a.public_key().fingerprint()),
+            AuthorizedKey::from(b.public_key().fingerprint())
         );
         let authorized = parse_authorized_keys(&content, "fixture").unwrap();
 
@@ -881,23 +998,23 @@ mod tests {
     }
 
     #[test]
-    fn authorized_keys_keep_the_last_entry_for_a_fingerprint() {
-        let fingerprint = key(1).public_key().fingerprint();
-        let content = format!("{fingerprint} old\n{fingerprint} new\n");
+    fn authorized_keys_keep_the_last_entry_for_a_key() {
+        let entry = AuthorizedKey::from(key(1).public_key().fingerprint());
+        let content = format!("{entry} old\n{entry} new\n");
         let authorized = parse_authorized_keys(&content, "fixture").unwrap();
 
         assert_eq!(authorized.len(), 1);
         assert_eq!(authorized.comment(&key(1).public_key()), Some("new"));
     }
 
-    /// An entry names a key by fingerprint; a full public token is not one.
+    /// An entry names a key by its hash; a full public token is not one.
     #[test]
     fn authorized_keys_reject_public_tokens() {
         let error = parse_authorized_keys(&key(1).public_key().to_token(), "fixture")
             .unwrap_err()
             .to_string();
         assert!(error.contains("fixture:1"), "{error}");
-        assert!(error.contains(FINGERPRINT_PREFIX), "{error}");
+        assert!(error.contains(AUTHORIZED_KEY_PREFIX), "{error}");
     }
 
     #[test]
@@ -960,14 +1077,19 @@ mod tests {
         let path = directory.path().join("client.key");
         generate_auth_key_command(Some(&path), false, false).unwrap();
         let content = std::fs::read_to_string(&path).unwrap();
-        let private_key = parse_private_key(&content, "fixture").unwrap();
-        assert!(
-            content
-                .lines()
-                .any(|line| line == private_key.public_key().fingerprint().to_string())
-        );
-        show_auth_key_command(&path, false).unwrap();
-        show_auth_key_command(&path, true).unwrap();
+        let fingerprint = parse_private_key(&content, "fixture")
+            .unwrap()
+            .public_key()
+            .fingerprint();
+        for line in [
+            AuthorizedKey::from(fingerprint).to_string(),
+            fingerprint.to_string(),
+        ] {
+            assert!(content.lines().any(|content_line| content_line == line));
+        }
+        for (fingerprint, json) in [(false, false), (false, true), (true, false), (true, true)] {
+            show_auth_key_command(&path, fingerprint, json).unwrap();
+        }
     }
 
     #[test]
