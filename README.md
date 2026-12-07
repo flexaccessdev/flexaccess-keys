@@ -7,8 +7,8 @@ for generating keys.
 This repository is the canonical home for:
 
 - the app-independent `mldsa87-sec:` private-key and `mldsa87-pub:` public-key
-  tokens;
-- generated private-key files and SSH-like authorized-key entries;
+  tokens, and `SHA384:` fingerprints;
+- generated private-key files and SSH-like authorized-keys entries;
 - key generation, parsing, derivation, raw signing, and verification;
 - common `generate-auth-key` and `show-auth-key` command behavior, provided by
   both the `flexaccess-keys` binary and standalone Node.js and Python scripts.
@@ -23,30 +23,45 @@ the library only signs or verifies the bytes supplied by that consumer.
 consumers must not reimplement the format. Keys are ML-DSA-87 (FIPS 204), the
 CNSA 2.0 signature algorithm; there is no other algorithm. Both tokens are
 unpadded URL-safe base64: the private token is the 32-byte FIPS 204 seed, the
-public token the 2592-byte public key:
+public token the 2592-byte public key. A public key's fingerprint is
+`SHA384:` and the base64url SHA-384 of the key:
 
 ```text
 mldsa87-sec:<private seed>
 mldsa87-pub:<public key>
+SHA384:<fingerprint>
 ```
 
-A generated private-key file is self-describing while remaining parseable as a
-single secret token:
+The 3468-character public token is for programs: a peer sends it on the wire
+with its signature. People handle the 71-character fingerprint instead. A
+generated private-key file holds the fingerprint and the private token, each
+on a line of its own so either can be copied by selecting its line:
 
 ```text
 # ML-DSA-87 authentication key
 # Created: 2026-12-03T19:00:00Z
-# Public key: mldsa87-pub:<public key> alice laptop
+#
+# Fingerprint: to authorize this key, add this line to a server's
+# authorized-keys file, optionally followed by a space and a comment naming
+# the key (such as "alice laptop"). To pin this key, use the fingerprint.
+SHA384:<fingerprint>
+#
+# Private key, keep secret:
 mldsa87-sec:<private seed>
 ```
 
-An authorized-keys document contains one public token per line, optionally
-followed by a comment. Blank lines and `#` comments are ignored:
+An authorized-keys document contains one fingerprint per line, optionally
+followed by a comment naming the key. Blank lines and `#` comments are
+ignored:
 
 ```text
-mldsa87-pub:<public key> alice laptop
-mldsa87-pub:<public key> build server
+SHA384:<fingerprint> alice laptop
+SHA384:<fingerprint> build server
+SHA384:<fingerprint>
 ```
+
+A peer presents its full public key; an application accepts it when the key's
+fingerprint is listed and the peer's signature verifies under that key.
 
 Private key files created with `--output` use mode `0600` on Unix.
 
@@ -112,7 +127,7 @@ cargo install --git https://github.com/flexaccessdev/flexaccess-keys --features 
 Or run from a local checkout without installing:
 
 ```bash
-cargo run --release --features cli -- generate-auth-key "alice laptop" > client.key
+cargo run --release --features cli -- generate-auth-key > client.key
 cargo run --release --features cli -- show-auth-key --private-key-file client.key
 ```
 
@@ -127,16 +142,16 @@ nothing to install: download the one that fits your machine and run it.
 
 ```bash
 curl -fsSLO https://flexaccessdev.github.io/flexaccess-keys/flexaccess-keys.mjs
-node flexaccess-keys.mjs generate-auth-key "alice laptop" --output client.key
-node flexaccess-keys.mjs show-auth-key --private-key-file client.key > authorized_keys
+node flexaccess-keys.mjs generate-auth-key --output client.key
+node flexaccess-keys.mjs show-auth-key --private-key-file client.key >> authorized_keys
 ```
 
 **Python:**
 
 ```bash
 curl -fsSLO https://flexaccessdev.github.io/flexaccess-keys/flexaccess-keys.py
-uv run flexaccess-keys.py generate-auth-key "alice laptop" --output client.key
-uv run flexaccess-keys.py show-auth-key --private-key-file client.key > authorized_keys
+uv run flexaccess-keys.py generate-auth-key --output client.key
+uv run flexaccess-keys.py show-auth-key --private-key-file client.key >> authorized_keys
 ```
 
 [uv](https://docs.astral.sh/uv/) reads the dependency declared in the script and
@@ -156,36 +171,34 @@ The examples below use the binary. They work unchanged with any of the scripts:
 replace `flexaccess-keys` with `node flexaccess-keys.mjs` or
 `uv run flexaccess-keys.py`.
 
-Generate a private key and derive its authorized-key entry:
+Generate a private key and print its fingerprint:
 
 ```bash
-flexaccess-keys generate-auth-key "alice laptop" > client.key
-flexaccess-keys show-auth-key --private-key-file client.key > authorized_keys
-
-# The fingerprint a client pins to authenticate a server holding this key
-flexaccess-keys show-auth-key --private-key-file server.key --fingerprint
+flexaccess-keys generate-auth-key --output client.key
+flexaccess-keys show-auth-key --private-key-file client.key
 # SHA384:...
 
-# 0.5-compatible structured generation for automation
-flexaccess-keys generate-auth-key "alice laptop" --json
-# {"authorized_key":"mldsa87-pub:... alice laptop","private_key":"mldsa87-sec:..."}
+# Authorize the key on a server, with an optional comment naming it
+echo "$(flexaccess-keys show-auth-key --private-key-file client.key) alice laptop" \
+  >> authorized_keys
+
+# Structured generation for automation
+flexaccess-keys generate-auth-key --json
+# {"fingerprint":"SHA384:...","private_key":"mldsa87-sec:..."}
 ```
 
 Like `age-keygen`, `generate-auth-key` writes a self-describing private-key file
-to stdout by default; its `# Public key:` header includes the authorized-key
-entry and comment. Use `--output client.key` to create the private-key file with
+to stdout by default, with the key's fingerprint on its own line above the
+private token. Use `--output client.key` to create the private-key file with
 mode `0600` on Unix instead; add `--force` to replace an existing file.
-Successful generation writes nothing to stderr. The explicit `--json` mode
-retains the 0.5 command behavior: it writes both the authorized-key entry and
-private-key token to stdout as one JSON object without creating a file.
+Successful generation writes nothing to stderr. `--json` writes the fingerprint
+and private-key token to stdout as one JSON object without creating a file.
 
-Public-key output is deliberately separate. `show-auth-key` derives the entry
-from the private key and writes it to stdout; pass `--comment` to replace the
-stored comment, or add `--json` and select `.authorized_key` with `jq` for
-structured automation. `--fingerprint` prints the key's `SHA384:` fingerprint
-instead (`.fingerprint` with `--json`): a server's operator hands it to clients,
-which pin it to authenticate the server. Stderr is reserved for errors in every
-mode.
+`show-auth-key` derives the key's `SHA384:` fingerprint from the private key
+and writes it to stdout (`.fingerprint` with `--json`). The fingerprint serves
+both directions: a client's goes in a server's authorized-keys file, and a
+server's goes to its clients, which pin it to authenticate the server. Stderr
+is reserved for errors in every mode.
 
 ## Library
 
@@ -221,7 +234,8 @@ The primary API consists of:
 - `PublicKey`: parse, serialize, fingerprint, and verify a signature;
 - `Fingerprint`: parse and display a `SHA384:` fingerprint, and check whether
   it names a given public key;
-- `AuthorizedKey` and `AuthorizedKeys`: comments and authorized-key parsing;
+- `AuthorizedKey` and `AuthorizedKeys`: authorized-keys entries (a
+  fingerprint and a comment), parsing, and lookup by public key;
 - private-key and authorized-key file loaders;
 - shared implementations of the two CLI operations.
 

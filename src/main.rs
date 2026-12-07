@@ -15,9 +15,6 @@ struct Args {
 enum Command {
     /// Generate an ML-DSA-87 authentication private key
     GenerateAuthKey {
-        /// Comment appended to the authorized-key entry
-        comment: Option<String>,
-
         /// Path where the private key file is saved ("-" means stdout)
         #[arg(short, long, conflicts_with = "json")]
         output: Option<PathBuf>,
@@ -26,27 +23,19 @@ enum Command {
         #[arg(long, requires = "output")]
         force: bool,
 
-        /// Print the authorized-key entry and private key as JSON
+        /// Print the fingerprint and private key as JSON
         #[arg(long)]
         json: bool,
     },
 
-    /// Derive an authorized-key entry from a private key file
+    /// Print a private key file's fingerprint: its authorized-keys entry, and
+    /// what a peer pins
     ShowAuthKey {
         /// Path to the ML-DSA-87 authentication private key file
         #[arg(long)]
         private_key_file: PathBuf,
 
-        /// Replace the comment stored in the key file header
-        #[arg(short, long, conflicts_with = "fingerprint")]
-        comment: Option<String>,
-
-        /// Print the key's SHA384 fingerprint, which a peer pins, instead of
-        /// the authorized-key entry
-        #[arg(long)]
-        fingerprint: bool,
-
-        /// Print the authorized-key entry (or fingerprint) as JSON
+        /// Print the fingerprint as JSON
         #[arg(long)]
         json: bool,
     },
@@ -75,26 +64,17 @@ fn expand_tilde(path: PathBuf) -> PathBuf {
 fn main() -> flexaccess_keys::Result<()> {
     match Args::parse().command {
         Command::GenerateAuthKey {
-            comment,
             output,
             force,
             json,
         } => flexaccess_keys::generate_auth_key_command(
             output.map(expand_tilde).as_deref(),
             force,
-            comment.as_deref().unwrap_or_default(),
             json,
         ),
         Command::ShowAuthKey {
             private_key_file,
-            comment,
-            fingerprint,
             json,
-        } => flexaccess_keys::show_auth_key_command(
-            &expand_tilde(private_key_file),
-            comment.as_deref(),
-            fingerprint,
-            json,
-        ),
+        } => flexaccess_keys::show_auth_key_command(&expand_tilde(private_key_file), json),
     }
 }

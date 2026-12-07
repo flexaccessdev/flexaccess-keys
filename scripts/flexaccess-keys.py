@@ -7,8 +7,8 @@
 or newer (any non-end-of-life release).
 
 Usage:
-  uv run flexaccess-keys.py generate-auth-key [COMMENT] [-o FILE [--force]] [--json]
-  uv run flexaccess-keys.py show-auth-key --private-key-file FILE [-c COMMENT | --fingerprint] [--json]
+  uv run flexaccess-keys.py generate-auth-key [-o FILE [--force]] [--json]
+  uv run flexaccess-keys.py show-auth-key --private-key-file FILE [--json]
 
 `uv run` installs the `cryptography` dependency declared above into a
 throwaway environment. Without uv, run it with `python3` after
@@ -70,10 +70,11 @@ from cryptography.exceptions import UnsupportedAlgorithm  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey  # noqa: E402
 
 PRIVATE_PREFIX = "mldsa87-sec:"
-PUBLIC_PREFIX = "mldsa87-pub:"
-PUBLIC_HEADER = "# Public key:"
+FINGERPRINT_PREFIX = "SHA384:"
 # 32 bytes encode to 43 characters; the last one carries two zero bits.
 KEY_B64URL = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
+# A SHA-384 hash is 48 bytes, which encode to exactly 64 characters.
+FINGERPRINT_B64URL = re.compile(r"[A-Za-z0-9_-]{64}")
 
 
 class CliError(Exception):
@@ -84,8 +85,9 @@ def b64url(raw):
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def public_b64(private_key):
-    return b64url(private_key.public_key().public_bytes_raw())
+def fingerprint_of(private_key):
+    raw = private_key.public_key().public_bytes_raw()
+    return FINGERPRINT_PREFIX + b64url(hashlib.sha384(raw).digest())
 
 
 def private_key_from_seed(seed):
@@ -100,15 +102,19 @@ def private_key_from_seed(seed):
         )
 
 
-def validate_comment(comment):
-    if "\r" in comment or "\n" in comment:
-        raise CliError("Authorized-key comment must not contain line breaks")
-    return comment.strip()
-
-
-def authorized_key(public, comment):
-    entry = PUBLIC_PREFIX + public
-    return f"{entry} {comment}" if comment else entry
+def key_file(created, fingerprint, private_token):
+    return (
+        "# ML-DSA-87 authentication key\n"
+        f"# Created: {created}\n"
+        "#\n"
+        "# Fingerprint: to authorize this key, add this line to a server's\n"
+        "# authorized-keys file, optionally followed by a space and a comment naming\n"
+        '# the key (such as "alice laptop"). To pin this key, use the fingerprint.\n'
+        f"{fingerprint}\n"
+        "#\n"
+        "# Private key, keep secret:\n"
+        f"{private_token}\n"
+    )
 
 
 def dump_json(value):
@@ -156,28 +162,22 @@ def write_private_key_file(path, content, force):
 def generate_auth_key(args):
     if args.force and args.output is None:
         raise CliError("--force requires --output")
-    comment = validate_comment(args.comment)
     # The private key is stored as its FIPS 204 seed.
     seed = secrets.token_bytes(32)
     private_key = private_key_from_seed(seed)
     private_token = PRIVATE_PREFIX + b64url(seed)
-    entry = authorized_key(public_b64(private_key), comment)
+    fingerprint = fingerprint_of(private_key)
 
     if args.json:
-        print(dump_json({"authorized_key": entry, "private_key": private_token}))
+        print(dump_json({"fingerprint": fingerprint, "private_key": private_token}))
         return
 
     created = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    key_file = (
-        "# ML-DSA-87 authentication key\n"
-        f"# Created: {created}\n"
-        f"{PUBLIC_HEADER} {entry}\n"
-        f"{private_token}\n"
-    )
+    content = key_file(created, fingerprint, private_token)
     if args.output is None or args.output == "-":
-        sys.stdout.write(key_file)
+        sys.stdout.write(content)
     else:
-        write_private_key_file(os.path.expanduser(args.output), key_file, args.force)
+        write_private_key_file(os.path.expanduser(args.output), content, args.force)
 
 
 def show_auth_key(args):
@@ -193,53 +193,53 @@ def show_auth_key(args):
         raise CliError(
             f"Failed to read private key file {path}: stream did not contain valid UTF-8"
         )
-    # Split on LF only (like the reference parser) so a stray CR stays inside
-    # its line and is rejected, rather than silently starting a new line.
-    lines = [line.strip() for line in content.split("\n")]
+    def invalid(message):
+        return CliError(f"Invalid authentication private key in {path}: {message}")
 
-    key_lines = [line for line in lines if line and not line.startswith("#")]
-    if not key_lines:
+    # Besides `#` lines and blank lines, a key file holds exactly one private
+    # key line and at most one fingerprint line, in either order. Split on LF
+    # only (like the reference parser) so a stray CR stays inside its line and
+    # is rejected, rather than silently starting a new line.
+    found = {}
+    for line in (line.strip() for line in content.split("\n")):
+        if not line or line.startswith("#"):
+            continue
+        # Never echo an unrecognized line: it may be a mangled secret.
+        if line.startswith(PRIVATE_PREFIX):
+            kind = "private key"
+        elif line.startswith(FINGERPRINT_PREFIX):
+            kind = "fingerprint"
+        else:
+            raise invalid(
+                f"a line is neither a '{PRIVATE_PREFIX}' private key nor a "
+                f"'{FINGERPRINT_PREFIX}' fingerprint"
+            )
+        if kind in found:
+            raise invalid(f"multiple {kind} lines")
+        found[kind] = line
+
+    private_line = found.get("private key")
+    if private_line is None:
         raise CliError(f"No authentication private key found in {path}")
-    if len(key_lines) > 1:
-        raise CliError(f"Invalid authentication private key in {path}: multiple key lines")
-    if not key_lines[0].startswith(PRIVATE_PREFIX):
-        raise CliError(
-            f"Invalid authentication private key in {path}: "
-            f"Private key must start with '{PRIVATE_PREFIX}'"
-        )
-    encoded = key_lines[0][len(PRIVATE_PREFIX):]
+    encoded = private_line[len(PRIVATE_PREFIX):]
     if not KEY_B64URL.fullmatch(encoded):
-        raise CliError(
-            f"Invalid authentication private key in {path}: "
-            "ML-DSA-87 private key must be 43 base64url characters encoding 32 bytes"
-        )
+        raise invalid("ML-DSA-87 private key must be 43 base64url characters encoding 32 bytes")
     seed = base64.urlsafe_b64decode(encoded + "=")
-    private_key = private_key_from_seed(seed)
-    public = public_b64(private_key)
-    if args.fingerprint:
-        raw = private_key.public_key().public_bytes_raw()
-        fingerprint = "SHA384:" + b64url(hashlib.sha384(raw).digest())
-        print(dump_json({"fingerprint": fingerprint}) if args.json else fingerprint)
-        return
+    fingerprint = fingerprint_of(private_key_from_seed(seed))
 
-    if args.comment is not None:
-        comment = validate_comment(args.comment)
-    else:
-        # A `# Public key:` header naming this key contributes its comment; a
-        # stale header for a different key is ignored.
-        comment = ""
-        token = PUBLIC_PREFIX + public
-        for line in lines:
-            if not line.startswith(PUBLIC_HEADER):
-                continue
-            rest = line[len(PUBLIC_HEADER):].lstrip()
-            after = rest[len(token):]
-            if rest.startswith(token) and after[:1].isspace():
-                comment = validate_comment(after)
-                break
+    fingerprint_line = found.get("fingerprint")
+    if fingerprint_line is not None:
+        if any(char.isspace() for char in fingerprint_line):
+            raise invalid("the fingerprint line must hold only the fingerprint")
+        if not FINGERPRINT_B64URL.fullmatch(fingerprint_line[len(FINGERPRINT_PREFIX):]):
+            raise invalid("Key fingerprint must be 64 base64url characters encoding 48 bytes")
+        if fingerprint_line != fingerprint:
+            raise invalid(
+                f"fingerprint line {fingerprint_line} does not match the private key, "
+                f"whose fingerprint is {fingerprint}"
+            )
 
-    entry = authorized_key(public, comment)
-    print(dump_json({"authorized_key": entry}) if args.json else entry)
+    print(dump_json({"fingerprint": fingerprint}) if args.json else fingerprint)
 
 
 def parser():
@@ -252,9 +252,6 @@ def parser():
     generate = commands.add_parser(
         "generate-auth-key", help="Generate an ML-DSA-87 authentication private key"
     )
-    generate.add_argument(
-        "comment", nargs="?", default="", help="Comment appended to the authorized-key entry"
-    )
     output = generate.add_mutually_exclusive_group()
     output.add_argument(
         "-o", "--output", help='Path where the private key file is saved ("-" means stdout)'
@@ -262,7 +259,7 @@ def parser():
     output.add_argument(
         "--json",
         action="store_true",
-        help="Print the authorized-key entry and private key as JSON",
+        help="Print the fingerprint and private key as JSON",
     )
     generate.add_argument(
         "--force", action="store_true", help="Overwrite an existing output file"
@@ -270,27 +267,19 @@ def parser():
     generate.set_defaults(run=generate_auth_key)
 
     show = commands.add_parser(
-        "show-auth-key", help="Derive an authorized-key entry from a private key file"
+        "show-auth-key",
+        help="Print a private key file's fingerprint: its authorized-keys entry, and what "
+        "a peer pins",
     )
     show.add_argument(
         "--private-key-file",
         required=True,
         help="Path to the ML-DSA-87 authentication private key file",
     )
-    shown = show.add_mutually_exclusive_group()
-    shown.add_argument(
-        "-c", "--comment", help="Replace the comment stored in the key file header"
-    )
-    shown.add_argument(
-        "--fingerprint",
-        action="store_true",
-        help="Print the key's SHA384 fingerprint, which a peer pins, instead of the "
-        "authorized-key entry",
-    )
     show.add_argument(
         "--json",
         action="store_true",
-        help="Print the authorized-key entry (or fingerprint) as JSON",
+        help="Print the fingerprint as JSON",
     )
     show.set_defaults(run=show_auth_key)
     return root
