@@ -7,8 +7,9 @@ for generating keys.
 This repository is the canonical home for:
 
 - the app-independent `mldsa87-sec:` private-key and `mldsa87-pub:` public-key
-  tokens;
-- generated private-key files and SSH-like authorized-key entries;
+  tokens, `mldsa87-sha384:` authorized-keys entries and `SHA384:` server
+  fingerprints;
+- generated private-key files and SSH-like authorized-keys entries;
 - key generation, parsing, derivation, raw signing, and verification;
 - common `generate-auth-key` and `show-auth-key` command behavior, provided by
   both the `flexaccess-keys` binary and standalone Node.js and Python scripts.
@@ -30,23 +31,48 @@ mldsa87-sec:<private seed>
 mldsa87-pub:<public key>
 ```
 
-A generated private-key file is self-describing while remaining parseable as a
-single secret token:
+The 3468-character public token is for programs: a peer sends it on the wire
+with its signature. People name a key by the base64url SHA-384 of its public
+key instead, with a prefix for each role so that one is refused where the
+other belongs:
+
+```text
+mldsa87-sha384:<hash>    an authorized-keys entry: a server lists its clients
+SHA384:<hash>            a server fingerprint: a client pins its server
+```
+
+A key has no role of its own, so a generated private-key file holds both,
+each on a line of its own so any value can be copied by selecting its line:
 
 ```text
 # ML-DSA-87 authentication key
 # Created: 2026-12-03T19:00:00Z
-# Public key: mldsa87-pub:<public key> alice laptop
+#
+# Authorized-keys entry: to authorize this key, add this line to a server's
+# authorized-keys file, optionally followed by a space and a comment naming
+# the key (such as "alice laptop").
+mldsa87-sha384:<hash>
+#
+# Server fingerprint: if this is a server's key, its clients pin this line.
+SHA384:<hash>
+#
+# Private key, keep secret:
 mldsa87-sec:<private seed>
 ```
 
-An authorized-keys document contains one public token per line, optionally
-followed by a comment. Blank lines and `#` comments are ignored:
+An authorized-keys document contains one `mldsa87-sha384:` entry per line,
+optionally followed by a comment naming the key. Blank lines and `#` comments
+are ignored:
 
 ```text
-mldsa87-pub:<public key> alice laptop
-mldsa87-pub:<public key> build server
+mldsa87-sha384:<hash> alice laptop
+mldsa87-sha384:<hash> build server
+mldsa87-sha384:<hash>
 ```
+
+A peer presents its full public key; an application accepts it when the key
+is listed (or, for a server, matches the pinned fingerprint) and the peer's
+signature verifies under that key.
 
 Private key files created with `--output` use mode `0600` on Unix.
 
@@ -88,12 +114,12 @@ Install a specific release:
 
 ```bash
 # Linux/macOS
-curl -sSL https://flexaccessdev.github.io/flexaccess-keys/install.sh | bash -s v0.0.5
+curl -sSL https://flexaccessdev.github.io/flexaccess-keys/install.sh | bash -s v0.0.6
 ```
 
 ```powershell
 # Windows
-& ([scriptblock]::Create((irm https://flexaccessdev.github.io/flexaccess-keys/install.ps1))) v0.0.5
+& ([scriptblock]::Create((irm https://flexaccessdev.github.io/flexaccess-keys/install.ps1))) v0.0.6
 ```
 
 By default the installer pulls the latest stable release. Use `--prerelease`
@@ -112,7 +138,7 @@ cargo install --git https://github.com/flexaccessdev/flexaccess-keys --features 
 Or run from a local checkout without installing:
 
 ```bash
-cargo run --release --features cli -- generate-auth-key "alice laptop" > client.key
+cargo run --release --features cli -- generate-auth-key > client.key
 cargo run --release --features cli -- show-auth-key --private-key-file client.key
 ```
 
@@ -127,16 +153,18 @@ nothing to install: download the one that fits your machine and run it.
 
 ```bash
 curl -fsSLO https://flexaccessdev.github.io/flexaccess-keys/flexaccess-keys.mjs
-node flexaccess-keys.mjs generate-auth-key "alice laptop" --output client.key
-node flexaccess-keys.mjs show-auth-key --private-key-file client.key > authorized_keys
+node flexaccess-keys.mjs generate-auth-key --output client.key &&
+  entry=$(node flexaccess-keys.mjs show-auth-key --private-key-file client.key) &&
+  printf '\n%s\n' "$entry" >> authorized_keys
 ```
 
 **Python:**
 
 ```bash
 curl -fsSLO https://flexaccessdev.github.io/flexaccess-keys/flexaccess-keys.py
-uv run flexaccess-keys.py generate-auth-key "alice laptop" --output client.key
-uv run flexaccess-keys.py show-auth-key --private-key-file client.key > authorized_keys
+uv run flexaccess-keys.py generate-auth-key --output client.key &&
+  entry=$(uv run flexaccess-keys.py show-auth-key --private-key-file client.key) &&
+  printf '\n%s\n' "$entry" >> authorized_keys
 ```
 
 [uv](https://docs.astral.sh/uv/) reads the dependency declared in the script and
@@ -145,7 +173,18 @@ installs `cryptography` in a throwaway environment. Without uv, run
 
 Both scripts run on Linux, macOS, and Windows. On Windows, use
 `Invoke-WebRequest -OutFile` in place of `curl -fsSLO` if `curl` is not
-available.
+available. The commands above are for Bash; in PowerShell (Windows PowerShell
+5.1 or PowerShell 7), generate and authorize a key with:
+
+```powershell
+node flexaccess-keys.mjs generate-auth-key --output client.key
+if ($?) {
+  $entry = node flexaccess-keys.mjs show-auth-key --private-key-file client.key
+  if ($?) { Add-Content -Path authorized_keys -Value "`n$entry" }
+}
+```
+
+For Python, replace `node flexaccess-keys.mjs` with `uv run flexaccess-keys.py`.
 
 See [docs/scripts.md](docs/scripts.md) for how the scripts work and for
 copy-paste recipes that build the same keys inside your own tooling.
@@ -156,36 +195,44 @@ The examples below use the binary. They work unchanged with any of the scripts:
 replace `flexaccess-keys` with `node flexaccess-keys.mjs` or
 `uv run flexaccess-keys.py`.
 
-Generate a private key and derive its authorized-key entry:
+Generate a private key and authorize it on a server:
 
 ```bash
-flexaccess-keys generate-auth-key "alice laptop" > client.key
-flexaccess-keys show-auth-key --private-key-file client.key > authorized_keys
+# Authorize the new key, with an optional comment naming it. Each step runs only
+# if the one before succeeded, so an existing client.key, which generation
+# refuses to overwrite, is not authorized in its place. The append starts with a
+# newline in case the file's last line has none.
+flexaccess-keys generate-auth-key --output client.key &&
+  entry=$(flexaccess-keys show-auth-key --private-key-file client.key) &&
+  printf '\n%s alice laptop\n' "$entry" >> authorized_keys
 
-# The fingerprint a client pins to authenticate a server holding this key
+# Print a key's authorized-keys entry
+flexaccess-keys show-auth-key --private-key-file client.key
+# mldsa87-sha384:...
+
+# The server fingerprint a client pins to authenticate a server holding this key
 flexaccess-keys show-auth-key --private-key-file server.key --fingerprint
 # SHA384:...
 
-# 0.5-compatible structured generation for automation
-flexaccess-keys generate-auth-key "alice laptop" --json
-# {"authorized_key":"mldsa87-pub:... alice laptop","private_key":"mldsa87-sec:..."}
+# Structured generation for automation
+flexaccess-keys generate-auth-key --json
+# {"authorized_key":"mldsa87-sha384:...","fingerprint":"SHA384:...","private_key":"mldsa87-sec:..."}
 ```
 
 Like `age-keygen`, `generate-auth-key` writes a self-describing private-key file
-to stdout by default; its `# Public key:` header includes the authorized-key
-entry and comment. Use `--output client.key` to create the private-key file with
-mode `0600` on Unix instead; add `--force` to replace an existing file.
-Successful generation writes nothing to stderr. The explicit `--json` mode
-retains the 0.5 command behavior: it writes both the authorized-key entry and
-private-key token to stdout as one JSON object without creating a file.
+to stdout by default, with the key's authorized-keys entry and server
+fingerprint each on its own line above the private token. Use
+`--output client.key` to create the private-key file with mode `0600` on Unix
+instead; add `--force` to replace an existing file. Successful generation
+writes nothing to stderr. `--json` writes the authorized-keys entry, server
+fingerprint and private-key token to stdout as one JSON object without creating
+a file.
 
-Public-key output is deliberately separate. `show-auth-key` derives the entry
-from the private key and writes it to stdout; pass `--comment` to replace the
-stored comment, or add `--json` and select `.authorized_key` with `jq` for
-structured automation. `--fingerprint` prints the key's `SHA384:` fingerprint
-instead (`.fingerprint` with `--json`): a server's operator hands it to clients,
-which pin it to authenticate the server. Stderr is reserved for errors in every
-mode.
+`show-auth-key` derives the key's `mldsa87-sha384:` authorized-keys entry from
+the private key and writes it to stdout (`.authorized_key` with `--json`).
+`--fingerprint` prints the key's `SHA384:` server fingerprint instead
+(`.fingerprint` with `--json`): a server's operator hands it to clients, which
+pin it to authenticate the server. Stderr is reserved for errors in every mode.
 
 ## Library
 
@@ -194,7 +241,7 @@ release tag:
 
 ```toml
 [dependencies]
-flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", tag = "v0.0.5", default-features = false }
+flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", tag = "v0.0.6", default-features = false }
 ```
 
 ### Features
@@ -219,9 +266,10 @@ The primary API consists of:
 - `PrivateKey`: generate, parse, serialize, derive a public key, and sign an
   application-defined message;
 - `PublicKey`: parse, serialize, fingerprint, and verify a signature;
-- `Fingerprint`: parse and display a `SHA384:` fingerprint, and check whether
-  it names a given public key;
-- `AuthorizedKey` and `AuthorizedKeys`: comments and authorized-key parsing;
+- `Fingerprint`: a public key's SHA-384; parse and display it as a `SHA384:`
+  server fingerprint, and check whether it names a given public key;
+- `AuthorizedKey` and `AuthorizedKeys`: `mldsa87-sha384:` authorized-keys
+  entries (a hash and a comment), parsing, and lookup by public key;
 - private-key and authorized-key file loaders;
 - shared implementations of the two CLI operations.
 
