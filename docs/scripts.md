@@ -45,9 +45,17 @@ to a server's authorized-keys file (a space and a comment naming the key may
 follow it):
 
 ```bash
-node flexaccess-keys.mjs generate-auth-key --output client.key
-entry=$(node flexaccess-keys.mjs show-auth-key --private-key-file client.key) &&
+node flexaccess-keys.mjs generate-auth-key --output client.key &&
+  entry=$(node flexaccess-keys.mjs show-auth-key --private-key-file client.key) &&
   printf '\n%s\n' "$entry" >> authorized_keys
+```
+
+The same in PowerShell (Windows PowerShell 5.1 or PowerShell 7):
+
+```powershell
+node flexaccess-keys.mjs generate-auth-key --output client.key
+if ($LASTEXITCODE -eq 0) { $entry = node flexaccess-keys.mjs show-auth-key --private-key-file client.key }
+if ($LASTEXITCODE -eq 0) { Add-Content -Path authorized_keys -Value "`n$entry" }
 ```
 
 Print the server fingerprint a client pins to authenticate a server holding a
@@ -116,7 +124,7 @@ hash=$(
     printf '%s=' "$seed" | tr '_-' '/+' | openssl base64 -d -A
   } | openssl pkey -inform DER -pubout -outform DER | tail -c 2592 \
     | openssl dgst -sha384 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '='
-) || { hash=; echo "Error: could not derive the public key" >&2; }
+) || { hash=; echo "Error: could not derive the public key" >&2; false; }
 ```
 
 To write a private-key file the tooling parses (only the private token line is
@@ -154,6 +162,7 @@ if hash=$(
   echo "SHA384:$hash"
 else
   echo "Error: could not derive the public key from client.key" >&2
+  false
 fi
 ```
 

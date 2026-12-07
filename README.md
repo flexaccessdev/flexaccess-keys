@@ -153,8 +153,8 @@ nothing to install: download the one that fits your machine and run it.
 
 ```bash
 curl -fsSLO https://flexaccessdev.github.io/flexaccess-keys/flexaccess-keys.mjs
-node flexaccess-keys.mjs generate-auth-key --output client.key
-entry=$(node flexaccess-keys.mjs show-auth-key --private-key-file client.key) &&
+node flexaccess-keys.mjs generate-auth-key --output client.key &&
+  entry=$(node flexaccess-keys.mjs show-auth-key --private-key-file client.key) &&
   printf '\n%s\n' "$entry" >> authorized_keys
 ```
 
@@ -162,8 +162,8 @@ entry=$(node flexaccess-keys.mjs show-auth-key --private-key-file client.key) &&
 
 ```bash
 curl -fsSLO https://flexaccessdev.github.io/flexaccess-keys/flexaccess-keys.py
-uv run flexaccess-keys.py generate-auth-key --output client.key
-entry=$(uv run flexaccess-keys.py show-auth-key --private-key-file client.key) &&
+uv run flexaccess-keys.py generate-auth-key --output client.key &&
+  entry=$(uv run flexaccess-keys.py show-auth-key --private-key-file client.key) &&
   printf '\n%s\n' "$entry" >> authorized_keys
 ```
 
@@ -173,7 +173,16 @@ installs `cryptography` in a throwaway environment. Without uv, run
 
 Both scripts run on Linux, macOS, and Windows. On Windows, use
 `Invoke-WebRequest -OutFile` in place of `curl -fsSLO` if `curl` is not
-available.
+available. The commands above are for Bash; in PowerShell (Windows PowerShell
+5.1 or PowerShell 7), generate and authorize a key with:
+
+```powershell
+node flexaccess-keys.mjs generate-auth-key --output client.key
+if ($LASTEXITCODE -eq 0) { $entry = node flexaccess-keys.mjs show-auth-key --private-key-file client.key }
+if ($LASTEXITCODE -eq 0) { Add-Content -Path authorized_keys -Value "`n$entry" }
+```
+
+For Python, replace `node flexaccess-keys.mjs` with `uv run flexaccess-keys.py`.
 
 See [docs/scripts.md](docs/scripts.md) for how the scripts work and for
 copy-paste recipes that build the same keys inside your own tooling.
@@ -184,17 +193,20 @@ The examples below use the binary. They work unchanged with any of the scripts:
 replace `flexaccess-keys` with `node flexaccess-keys.mjs` or
 `uv run flexaccess-keys.py`.
 
-Generate a private key and print its authorized-keys entry:
+Generate a private key and authorize it on a server:
 
 ```bash
-flexaccess-keys generate-auth-key --output client.key
+# Authorize the new key, with an optional comment naming it. Each step runs only
+# if the one before succeeded, so an existing client.key, which generation
+# refuses to overwrite, is not authorized in its place. The append starts with a
+# newline in case the file's last line has none.
+flexaccess-keys generate-auth-key --output client.key &&
+  entry=$(flexaccess-keys show-auth-key --private-key-file client.key) &&
+  printf '\n%s alice laptop\n' "$entry" >> authorized_keys
+
+# Print a key's authorized-keys entry
 flexaccess-keys show-auth-key --private-key-file client.key
 # mldsa87-sha384:...
-
-# Authorize the key on a server, with an optional comment naming it. Append only
-# if the entry was derived, after a newline in case the file's last line has none.
-entry=$(flexaccess-keys show-auth-key --private-key-file client.key) &&
-  printf '\n%s alice laptop\n' "$entry" >> authorized_keys
 
 # The server fingerprint a client pins to authenticate a server holding this key
 flexaccess-keys show-auth-key --private-key-file server.key --fingerprint
