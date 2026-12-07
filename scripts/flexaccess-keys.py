@@ -76,6 +76,14 @@ FINGERPRINT_PREFIX = "SHA384:"
 KEY_B64URL = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
 # A SHA-384 hash is 48 bytes, which encode to exactly 64 characters.
 HASH_B64URL = re.compile(r"[A-Za-z0-9_-]{64}")
+# Whitespace as the reference parser (Rust's `char::is_whitespace`) sees it:
+# Unicode White_Space. Python's str.strip() and str.isspace() also count
+# U+001C..U+001F.
+WHITESPACE = (
+    "\t\n\v\f\r \x85\xa0\u1680"
+    + "".join(map(chr, range(0x2000, 0x200B)))
+    + "\u2028\u2029\u202f\u205f\u3000"
+)
 
 
 class CliError(Exception):
@@ -223,7 +231,7 @@ def show_auth_key(args):
         (FINGERPRINT_PREFIX, "server fingerprint"),
     )
     found = {}
-    for line in (line.strip() for line in content.split("\n")):
+    for line in (line.strip(WHITESPACE) for line in content.split("\n")):
         if not line or line.startswith("#"):
             continue
         # Never echo an unrecognized line: it may be a mangled secret.
@@ -255,7 +263,7 @@ def show_auth_key(args):
         line = found.get(kind)
         if line is None:
             continue
-        if any(char.isspace() for char in line):
+        if any(char in WHITESPACE for char in line):
             raise invalid(f"the {kind} line must hold nothing else")
         if not HASH_B64URL.fullmatch(line[len(prefix):]):
             raise invalid(f"{what} must be 64 base64url characters encoding 48 bytes")

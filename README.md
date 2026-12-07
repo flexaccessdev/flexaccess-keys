@@ -154,7 +154,8 @@ nothing to install: download the one that fits your machine and run it.
 ```bash
 curl -fsSLO https://flexaccessdev.github.io/flexaccess-keys/flexaccess-keys.mjs
 node flexaccess-keys.mjs generate-auth-key --output client.key
-node flexaccess-keys.mjs show-auth-key --private-key-file client.key >> authorized_keys
+entry=$(node flexaccess-keys.mjs show-auth-key --private-key-file client.key) &&
+  printf '\n%s\n' "$entry" >> authorized_keys
 ```
 
 **Python:**
@@ -162,7 +163,8 @@ node flexaccess-keys.mjs show-auth-key --private-key-file client.key >> authoriz
 ```bash
 curl -fsSLO https://flexaccessdev.github.io/flexaccess-keys/flexaccess-keys.py
 uv run flexaccess-keys.py generate-auth-key --output client.key
-uv run flexaccess-keys.py show-auth-key --private-key-file client.key >> authorized_keys
+entry=$(uv run flexaccess-keys.py show-auth-key --private-key-file client.key) &&
+  printf '\n%s\n' "$entry" >> authorized_keys
 ```
 
 [uv](https://docs.astral.sh/uv/) reads the dependency declared in the script and
@@ -189,9 +191,10 @@ flexaccess-keys generate-auth-key --output client.key
 flexaccess-keys show-auth-key --private-key-file client.key
 # mldsa87-sha384:...
 
-# Authorize the key on a server, with an optional comment naming it
-echo "$(flexaccess-keys show-auth-key --private-key-file client.key) alice laptop" \
-  >> authorized_keys
+# Authorize the key on a server, with an optional comment naming it. Append only
+# if the entry was derived, after a newline in case the file's last line has none.
+entry=$(flexaccess-keys show-auth-key --private-key-file client.key) &&
+  printf '\n%s alice laptop\n' "$entry" >> authorized_keys
 
 # The server fingerprint a client pins to authenticate a server holding this key
 flexaccess-keys show-auth-key --private-key-file server.key --fingerprint

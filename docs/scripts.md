@@ -46,7 +46,8 @@ follow it):
 
 ```bash
 node flexaccess-keys.mjs generate-auth-key --output client.key
-node flexaccess-keys.mjs show-auth-key --private-key-file client.key >> authorized_keys
+entry=$(node flexaccess-keys.mjs show-auth-key --private-key-file client.key) &&
+  printf '\n%s\n' "$entry" >> authorized_keys
 ```
 
 Print the server fingerprint a client pins to authenticate a server holding a
@@ -101,18 +102,21 @@ Requires OpenSSL 3.5 or newer (ML-DSA support).
 
 A random 32-byte seed is the private key. The last 2592 bytes of the
 SubjectPublicKeyInfo DER derived from it are the raw public key, which is
-hashed.
+hashed. `pipefail`, set inside the command substitution only, makes a failed
+`openssl` step fail the assignment; without it, `openssl dgst` would hash
+empty input and print a valid-looking hash.
 
 ```bash
 umask 077  # the key file below is created private
 seed=$(openssl rand 32 | openssl base64 -A | tr '+/' '-_' | tr -d '=')
 hash=$(
+  set -o pipefail
   {
     printf '\x30\x34\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x13\x04\x22\x80\x20'
     printf '%s=' "$seed" | tr '_-' '/+' | openssl base64 -d -A
   } | openssl pkey -inform DER -pubout -outform DER | tail -c 2592 \
     | openssl dgst -sha384 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '='
-)
+) || { hash=; echo "Error: could not derive the public key" >&2; }
 ```
 
 To write a private-key file the tooling parses (only the private token line is
@@ -121,7 +125,7 @@ binary, the `>` redirection overwrites an existing file, so pick a path that is
 not in use:
 
 ```bash
-{
+[ -n "$hash" ] && {
   echo "# ML-DSA-87 authentication key"
   echo "# Created: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "mldsa87-sha384:$hash"
@@ -138,15 +142,19 @@ characters, so exactly one `=` restores the padding for decoding.
 
 ```bash
 tok=$(grep -m 1 '^[[:space:]]*mldsa87-sec:' client.key | tr -d '[:space:]')
-hash=$(
+if hash=$(
+  set -o pipefail
   {
     printf '\x30\x34\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x13\x04\x22\x80\x20'
     printf '%s=' "${tok#mldsa87-sec:}" | tr '_-' '/+' | openssl base64 -d -A
   } | openssl pkey -inform DER -pubout -outform DER | tail -c 2592 \
     | openssl dgst -sha384 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '='
-)
-echo "mldsa87-sha384:$hash"
-echo "SHA384:$hash"
+); then
+  echo "mldsa87-sha384:$hash"
+  echo "SHA384:$hash"
+else
+  echo "Error: could not derive the public key from client.key" >&2
+fi
 ```
 
 ### Node.js

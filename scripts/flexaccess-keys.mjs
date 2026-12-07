@@ -66,10 +66,14 @@ show-auth-key: print a private key file's authorized-keys entry, which a server 
 
 class CliError extends Error {}
 
-// String#trim also strips U+FEFF (a byte-order mark), which the reference
-// parser does not treat as whitespace; trim only real whitespace.
-const trim = (text) => text.replace(/^[^\S\uFEFF]+|[^\S\uFEFF]+$/g, "");
-const hasWhitespace = (text) => /[^\S\uFEFF]/.test(text);
+// Whitespace as the reference parser (Rust's `char::is_whitespace`) sees it:
+// Unicode White_Space. JavaScript's \s differs: it adds U+FEFF (a byte-order
+// mark) and lacks U+0085.
+const WHITESPACE = "\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
+const TRIM = new RegExp(`^[${WHITESPACE}]+|[${WHITESPACE}]+$`, "g");
+const HAS_WHITESPACE = new RegExp(`[${WHITESPACE}]`);
+const trim = (text) => text.replace(TRIM, "");
+const hasWhitespace = (text) => HAS_WHITESPACE.test(text);
 
 function expandTilde(path) {
   if (path === "~") return homedir();
