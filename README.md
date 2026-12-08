@@ -114,12 +114,12 @@ Install a specific release:
 
 ```bash
 # Linux/macOS
-curl -sSL https://flexaccessdev.github.io/flexaccess-keys/install.sh | bash -s v0.0.6
+curl -sSL https://flexaccessdev.github.io/flexaccess-keys/install.sh | bash -s v0.1.0
 ```
 
 ```powershell
 # Windows
-& ([scriptblock]::Create((irm https://flexaccessdev.github.io/flexaccess-keys/install.ps1))) v0.0.6
+& ([scriptblock]::Create((irm https://flexaccessdev.github.io/flexaccess-keys/install.ps1))) v0.1.0
 ```
 
 By default the installer pulls the latest stable release. Use `--prerelease`
@@ -241,7 +241,7 @@ release tag:
 
 ```toml
 [dependencies]
-flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", tag = "v0.0.6", default-features = false }
+flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", tag = "v0.1.0", default-features = false }
 ```
 
 ### Features
@@ -275,6 +275,15 @@ The primary API consists of:
 
 The optional `cli` feature enables the standalone binary and its Clap parser;
 the default library feature set remains empty.
+
+## Versioning
+
+Versions follow Cargo's semver rules for 0.x. A patch release (0.1.0 to 0.1.1)
+is backward compatible with every earlier release of its minor version: the
+public Rust API, key files, authorized-keys entries and server fingerprints
+that earlier releases wrote, and the CLI's and scripts' commands, flags and
+output all keep working. A minor release (0.1.x to 0.2.0) may break any of
+them, with no compatibility path for what it changes.
 
 ## Consumers
 
