@@ -35,8 +35,8 @@ pub const SIGNATURE_LENGTH: usize = 4627;
 /// which clients pin.
 pub const FINGERPRINT_PREFIX: &str = "SHA384:";
 /// The prefix of a public key's [`Fingerprint`] as an [`AuthorizedKey`]
-/// entry, which a server lists. It differs from [`FINGERPRINT_PREFIX`] so that
-/// neither can be pasted in place of the other.
+/// entry, which a server keeps in its authorized-keys file. It differs from
+/// [`FINGERPRINT_PREFIX`] so that neither can be pasted in place of the other.
 pub const AUTHORIZED_KEY_PREFIX: &str = "mldsa87-sha384:";
 
 pub type Seed = [u8; SEED_LENGTH];
