@@ -29,7 +29,8 @@ enum Command {
         json: bool,
     },
 
-    /// Print a private key file's authorized-keys entry, which a server lists
+    /// Print a private key file's authorized-keys entry, to add to a server's
+    /// authorized-keys file
     ShowAuthKey {
         /// Path to the ML-DSA-87 authentication private key file
         #[arg(long)]

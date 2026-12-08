@@ -56,7 +56,8 @@ generate-auth-key: generate an ML-DSA-87 authentication private key
       --json           Print the authorized-keys entry, server fingerprint and
                        private key as JSON
 
-show-auth-key: print a private key file's authorized-keys entry, which a server lists
+show-auth-key: print a private key file's authorized-keys entry, to add to a
+               server's authorized-keys file
       --private-key-file FILE  Path to the ML-DSA-87 authentication private key file
       --fingerprint            Print the key's server fingerprint, which clients
                                pin, instead of its authorized-keys entry
@@ -82,8 +83,8 @@ function expandTilde(path) {
 }
 
 // The SHA-384 of the raw public key, written two ways: after
-// AUTHORIZED_KEY_PREFIX as the entry a server lists, and after
-// FINGERPRINT_PREFIX as the server fingerprint clients pin.
+// AUTHORIZED_KEY_PREFIX as the entry a server's authorized-keys file holds,
+// and after FINGERPRINT_PREFIX as the server fingerprint clients pin.
 function keyIds(publicB64) {
   const hash = createHash("sha384")
     .update(Buffer.from(publicB64, "base64url"))

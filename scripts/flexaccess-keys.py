@@ -96,8 +96,9 @@ def b64url(raw):
 
 def key_ids(private_key):
     """The SHA-384 of the raw public key, written two ways: after
-    AUTHORIZED_KEY_PREFIX as the entry a server lists, and after
-    FINGERPRINT_PREFIX as the server fingerprint clients pin."""
+    AUTHORIZED_KEY_PREFIX as the entry a server's authorized-keys file
+    holds, and after FINGERPRINT_PREFIX as the server fingerprint clients
+    pin."""
     raw = private_key.public_key().public_bytes_raw()
     digest = b64url(hashlib.sha384(raw).digest())
     return AUTHORIZED_KEY_PREFIX + digest, FINGERPRINT_PREFIX + digest
@@ -305,7 +306,7 @@ def parser():
 
     show = commands.add_parser(
         "show-auth-key",
-        help="Print a private key file's authorized-keys entry, which a server lists",
+        help="Print a private key file's authorized-keys entry, to add to a server's authorized-keys file",
     )
     show.add_argument(
         "--private-key-file",
