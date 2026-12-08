@@ -35,7 +35,7 @@ const MIN_NODE = [24, 6];
 const EOL_NODE_MAJORS = new Set([25]);
 
 const PRIVATE_PREFIX = "mldsa87-sec:";
-const AUTHORIZED_KEY_PREFIX = "mldsa87-sha384:";
+const PUBLIC_KEY_ID_PREFIX = "mldsa87-sha384:";
 const FINGERPRINT_PREFIX = "SHA384:";
 // PKCS#8 for an ML-DSA-87 key in seed form (RFC 9881): the 32-byte seed follows.
 const PKCS8_HEADER = Buffer.from("3034020100300b0609608648016503040313042280" + "20", "hex");
@@ -53,15 +53,15 @@ Usage:
 generate-auth-key: generate an ML-DSA-87 authentication private key
   -o, --output FILE    Path where the private key file is saved ("-" means stdout)
       --force          Overwrite an existing output file
-      --json           Print the authorized-keys entry, server fingerprint and
+      --json           Print the public key ID, server fingerprint and
                        private key as JSON
 
-show-auth-key: print a private key file's authorized-keys entry, to add to a
-               server's authorized-keys file
+show-auth-key: print a private key file's public key ID, to add to a
+               server's authorized-clients file
       --private-key-file FILE  Path to the ML-DSA-87 authentication private key file
       --fingerprint            Print the key's server fingerprint, which clients
-                               pin, instead of its authorized-keys entry
-      --json                   Print the authorized-keys entry (or server
+                               pin, instead of its public key ID
+      --json                   Print the public key ID (or server
                                fingerprint) as JSON
 `;
 
@@ -83,14 +83,15 @@ function expandTilde(path) {
 }
 
 // The SHA-384 of the raw public key, written two ways: after
-// AUTHORIZED_KEY_PREFIX as the entry a server's authorized-keys file holds,
+// PUBLIC_KEY_ID_PREFIX as the public key ID a server's authorized-clients
+// file holds,
 // and after FINGERPRINT_PREFIX as the server fingerprint clients pin.
 function keyIds(publicB64) {
   const hash = createHash("sha384")
     .update(Buffer.from(publicB64, "base64url"))
     .digest("base64url");
   return {
-    authorizedKey: AUTHORIZED_KEY_PREFIX + hash,
+    publicKeyId: PUBLIC_KEY_ID_PREFIX + hash,
     fingerprint: FINGERPRINT_PREFIX + hash,
   };
 }
@@ -100,10 +101,10 @@ function keyFile(created, ids, seed) {
     "# ML-DSA-87 authentication key\n" +
     `# Created: ${rfc3339Utc(created)}\n` +
     "#\n" +
-    "# Authorized-keys entry: to authorize this key, add this line to a server's\n" +
-    "# authorized-keys file, optionally followed by a space and a comment naming\n" +
-    '# the key (such as "alice laptop").\n' +
-    `${ids.authorizedKey}\n` +
+    "# Public key ID: to authorize this key, add this line to a server's\n" +
+    "# authorized-clients file, optionally followed by a space and a comment\n" +
+    '# naming the client (such as "alice laptop").\n' +
+    `${ids.publicKeyId}\n` +
     "#\n" +
     "# Server fingerprint: if this is a server's key, its clients pin this line.\n" +
     `${ids.fingerprint}\n` +
@@ -198,9 +199,9 @@ function generateAuthKey(args) {
   if (values.json) {
     console.log(
       JSON.stringify({
-        authorized_key: ids.authorizedKey,
         fingerprint: ids.fingerprint,
         private_key: PRIVATE_PREFIX + seed,
+        public_key_id: ids.publicKeyId,
       }),
     );
     return;
@@ -247,11 +248,11 @@ function showAuthKey(args) {
     new CliError(`Invalid authentication private key in ${path}: ${message}`);
 
   // Besides `#` lines and blank lines, a key file holds exactly one private
-  // key line and at most one authorized-key line and one fingerprint line, in
+  // key line and at most one public key ID line and one fingerprint line, in
   // any order.
   const kinds = [
     [PRIVATE_PREFIX, "private key"],
-    [AUTHORIZED_KEY_PREFIX, "authorized-keys entry"],
+    [PUBLIC_KEY_ID_PREFIX, "public key ID"],
     [FINGERPRINT_PREFIX, "server fingerprint"],
   ];
   const found = {};
@@ -262,7 +263,7 @@ function showAuthKey(args) {
     if (kind === undefined) {
       throw invalid(
         `a line is none of a '${PRIVATE_PREFIX}' private key, a ` +
-          `'${AUTHORIZED_KEY_PREFIX}' authorized-keys entry or a ` +
+          `'${PUBLIC_KEY_ID_PREFIX}' public key ID or a ` +
           `'${FINGERPRINT_PREFIX}' fingerprint`,
       );
     }
@@ -280,7 +281,7 @@ function showAuthKey(args) {
   const ids = keyIds(derivePublic(seed));
 
   const checks = [
-    ["authorized-keys entry", AUTHORIZED_KEY_PREFIX, "Authorized key", ids.authorizedKey],
+    ["public key ID", PUBLIC_KEY_ID_PREFIX, "Public key ID", ids.publicKeyId],
     ["server fingerprint", FINGERPRINT_PREFIX, "Key fingerprint", ids.fingerprint],
   ];
   for (const [kind, prefix, what, expected] of checks) {
@@ -301,7 +302,7 @@ function showAuthKey(args) {
     console.log(values.json ? JSON.stringify({ fingerprint: ids.fingerprint }) : ids.fingerprint);
   } else {
     console.log(
-      values.json ? JSON.stringify({ authorized_key: ids.authorizedKey }) : ids.authorizedKey,
+      values.json ? JSON.stringify({ public_key_id: ids.publicKeyId }) : ids.publicKeyId,
     );
   }
 }

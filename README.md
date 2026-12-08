@@ -7,9 +7,9 @@ for generating keys.
 This repository is the canonical home for:
 
 - the app-independent `mldsa87-sec:` private-key and `mldsa87-pub:` public-key
-  tokens, `mldsa87-sha384:` authorized-keys entries and `SHA384:` server
+  tokens, `mldsa87-sha384:` public key IDs and `SHA384:` server
   fingerprints;
-- generated private-key files and SSH-like authorized-keys entries;
+- generated private-key files and SSH-like authorized-clients files;
 - key generation, parsing, derivation, raw signing, and verification;
 - common `generate-auth-key` and `show-auth-key` command behavior, provided by
   both the `flexaccess-keys` binary and standalone Node.js and Python scripts.
@@ -37,7 +37,7 @@ key instead, with a prefix for each role so that one is refused where the
 other belongs:
 
 ```text
-mldsa87-sha384:<hash>    an authorized-keys entry: a server lists its clients
+mldsa87-sha384:<hash>    a public key ID: a server lists its clients
 SHA384:<hash>            a server fingerprint: a client pins its server
 ```
 
@@ -48,9 +48,9 @@ each on a line of its own so any value can be copied by selecting its line:
 # ML-DSA-87 authentication key
 # Created: 2026-12-03T19:00:00Z
 #
-# Authorized-keys entry: to authorize this key, add this line to a server's
-# authorized-keys file, optionally followed by a space and a comment naming
-# the key (such as "alice laptop").
+# Public key ID: to authorize this key, add this line to a server's
+# authorized-clients file, optionally followed by a space and a comment
+# naming the client (such as "alice laptop").
 mldsa87-sha384:<hash>
 #
 # Server fingerprint: if this is a server's key, its clients pin this line.
@@ -60,8 +60,8 @@ SHA384:<hash>
 mldsa87-sec:<private seed>
 ```
 
-An authorized-keys document contains one `mldsa87-sha384:` entry per line,
-optionally followed by a comment naming the key. Blank lines and `#` comments
+An authorized-clients document contains one `mldsa87-sha384:` public key ID
+per line, optionally followed by a comment naming the client. Blank lines and `#` comments
 are ignored:
 
 ```text
@@ -154,8 +154,8 @@ nothing to install: download the one that fits your machine and run it.
 ```bash
 curl -fsSLO https://flexaccessdev.github.io/flexaccess-keys/flexaccess-keys.mjs
 node flexaccess-keys.mjs generate-auth-key --output client.key &&
-  entry=$(node flexaccess-keys.mjs show-auth-key --private-key-file client.key) &&
-  printf '\n%s\n' "$entry" >> authorized_keys
+  id=$(node flexaccess-keys.mjs show-auth-key --private-key-file client.key) &&
+  printf '\n%s\n' "$id" >> authorized_clients
 ```
 
 **Python:**
@@ -163,8 +163,8 @@ node flexaccess-keys.mjs generate-auth-key --output client.key &&
 ```bash
 curl -fsSLO https://flexaccessdev.github.io/flexaccess-keys/flexaccess-keys.py
 uv run flexaccess-keys.py generate-auth-key --output client.key &&
-  entry=$(uv run flexaccess-keys.py show-auth-key --private-key-file client.key) &&
-  printf '\n%s\n' "$entry" >> authorized_keys
+  id=$(uv run flexaccess-keys.py show-auth-key --private-key-file client.key) &&
+  printf '\n%s\n' "$id" >> authorized_clients
 ```
 
 [uv](https://docs.astral.sh/uv/) reads the dependency declared in the script and
@@ -179,8 +179,8 @@ available. The commands above are for Bash; in PowerShell (Windows PowerShell
 ```powershell
 node flexaccess-keys.mjs generate-auth-key --output client.key
 if ($?) {
-  $entry = node flexaccess-keys.mjs show-auth-key --private-key-file client.key
-  if ($?) { Add-Content -Path authorized_keys -Value "`n$entry" }
+  $id = node flexaccess-keys.mjs show-auth-key --private-key-file client.key
+  if ($?) { Add-Content -Path authorized_clients -Value "`n$id" }
 }
 ```
 
@@ -198,15 +198,15 @@ replace `flexaccess-keys` with `node flexaccess-keys.mjs` or
 Generate a private key and authorize it on a server:
 
 ```bash
-# Authorize the new key, with an optional comment naming it. Each step runs only
+# Authorize the new key, with an optional comment naming the client. Each step runs only
 # if the one before succeeded, so an existing client.key, which generation
 # refuses to overwrite, is not authorized in its place. The append starts with a
 # newline in case the file's last line has none.
 flexaccess-keys generate-auth-key --output client.key &&
-  entry=$(flexaccess-keys show-auth-key --private-key-file client.key) &&
-  printf '\n%s alice laptop\n' "$entry" >> authorized_keys
+  id=$(flexaccess-keys show-auth-key --private-key-file client.key) &&
+  printf '\n%s alice laptop\n' "$id" >> authorized_clients
 
-# Print a key's authorized-keys entry
+# Print a key's public key ID
 flexaccess-keys show-auth-key --private-key-file client.key
 # mldsa87-sha384:...
 
@@ -216,20 +216,22 @@ flexaccess-keys show-auth-key --private-key-file server.key --fingerprint
 
 # Structured generation for automation
 flexaccess-keys generate-auth-key --json
-# {"authorized_key":"mldsa87-sha384:...","fingerprint":"SHA384:...","private_key":"mldsa87-sec:..."}
+# {"fingerprint":"SHA384:...","private_key":"mldsa87-sec:...","public_key_id":"mldsa87-sha384:..."}
 ```
 
 Like `age-keygen`, `generate-auth-key` writes a self-describing private-key file
-to stdout by default, with the key's authorized-keys entry and server
+to stdout by default, with the key's public key ID and server
 fingerprint each on its own line above the private token. Use
 `--output client.key` to create the private-key file with mode `0600` on Unix
 instead; add `--force` to replace an existing file. Successful generation
-writes nothing to stderr. `--json` writes the authorized-keys entry, server
+writes nothing to stderr. `--json` writes the public key ID, server
 fingerprint and private-key token to stdout as one JSON object without creating
 a file.
 
-`show-auth-key` derives the key's `mldsa87-sha384:` authorized-keys entry from
-the private key and writes it to stdout (`.authorized_key` with `--json`).
+`show-auth-key` derives the key's `mldsa87-sha384:` public key ID from the
+private key and writes it to stdout (`.public_key_id` with `--json`): the
+key's owner hands it to a server's operator, who adds it to the server's
+authorized-clients file.
 `--fingerprint` prints the key's `SHA384:` server fingerprint instead
 (`.fingerprint` with `--json`): a server's operator hands it to clients, which
 pin it to authenticate the server. Stderr is reserved for errors in every mode.
@@ -265,12 +267,17 @@ The primary API consists of:
 
 - `PrivateKey`: generate, parse, serialize, derive a public key, and sign an
   application-defined message;
-- `PublicKey`: parse, serialize, fingerprint, and verify a signature;
-- `Fingerprint`: a public key's SHA-384; parse and display it as a `SHA384:`
-  server fingerprint, and check whether it names a given public key;
-- `AuthorizedKey` and `AuthorizedKeys`: `mldsa87-sha384:` authorized-keys
-  entries (a hash and a comment), parsing, and lookup by public key;
-- private-key and authorized-key file loaders;
+- `PublicKey`: parse, serialize, derive its ID and fingerprint, and verify a
+  signature;
+- `PublicKeyId`: a public key's SHA-384 as a `mldsa87-sha384:` public key ID,
+  which a server lists; parse and display it, and check whether it names a
+  given public key;
+- `Fingerprint`: the same SHA-384 as a `SHA384:` server fingerprint, which
+  clients pin; parse and display it, and check whether it names a given
+  public key;
+- `AuthorizedClient` and `AuthorizedClients`: authorized-clients entries (a
+  public key ID and a comment), parsing, and lookup by public key;
+- private-key and authorized-clients file loaders;
 - shared implementations of the two CLI operations.
 
 The optional `cli` feature enables the standalone binary and its Clap parser;
@@ -280,8 +287,8 @@ the default library feature set remains empty.
 
 Versions follow Cargo's semver rules for 0.x. A patch release (0.1.0 to 0.1.1)
 is backward compatible with every earlier release of its minor version: the
-public Rust API, key files, authorized-keys entries and server fingerprints
-that earlier releases wrote, and the CLI's and scripts' commands, flags and
+public Rust API, key files, public key IDs and server fingerprints that
+earlier releases wrote, and the CLI's and scripts' commands, flags and
 output all keep working. A minor release (0.1.x to 0.2.0) may break any of
 them, with no compatibility path for what it changes.
 
