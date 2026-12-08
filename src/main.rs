@@ -23,25 +23,24 @@ enum Command {
         #[arg(long, requires = "output")]
         force: bool,
 
-        /// Print the authorized-keys entry, server fingerprint and private key
-        /// as JSON
+        /// Print the public key ID, server fingerprint and private key as JSON
         #[arg(long)]
         json: bool,
     },
 
-    /// Print a private key file's authorized-keys entry, to add to a server's
-    /// authorized-keys file
+    /// Print a private key file's public key ID, to add to a server's
+    /// authorized-clients file
     ShowAuthKey {
         /// Path to the ML-DSA-87 authentication private key file
         #[arg(long)]
         private_key_file: PathBuf,
 
         /// Print the key's server fingerprint, which clients pin, instead of
-        /// its authorized-keys entry
+        /// its public key ID
         #[arg(long)]
         fingerprint: bool,
 
-        /// Print the authorized-keys entry (or server fingerprint) as JSON
+        /// Print the public key ID (or server fingerprint) as JSON
         #[arg(long)]
         json: bool,
     },

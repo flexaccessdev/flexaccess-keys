@@ -40,14 +40,14 @@ short; read the one you use before generating keys with it.
 
 ## Usage
 
-Write a private key file with mode `0600` and append its authorized-keys entry
-to a server's authorized-keys file (a space and a comment naming the key may
+Write a private key file with mode `0600` and append its public key ID to a
+server's authorized-clients file (a space and a comment naming the client may
 follow it):
 
 ```bash
 node flexaccess-keys.mjs generate-auth-key --output client.key &&
-  entry=$(node flexaccess-keys.mjs show-auth-key --private-key-file client.key) &&
-  printf '\n%s\n' "$entry" >> authorized_keys
+  id=$(node flexaccess-keys.mjs show-auth-key --private-key-file client.key) &&
+  printf '\n%s\n' "$id" >> authorized_clients
 ```
 
 The same in PowerShell (Windows PowerShell 5.1 or PowerShell 7):
@@ -55,8 +55,8 @@ The same in PowerShell (Windows PowerShell 5.1 or PowerShell 7):
 ```powershell
 node flexaccess-keys.mjs generate-auth-key --output client.key
 if ($?) {
-  $entry = node flexaccess-keys.mjs show-auth-key --private-key-file client.key
-  if ($?) { Add-Content -Path authorized_keys -Value "`n$entry" }
+  $id = node flexaccess-keys.mjs show-auth-key --private-key-file client.key
+  if ($?) { Add-Content -Path authorized_clients -Value "`n$id" }
 }
 ```
 
@@ -74,7 +74,7 @@ atomically. `--json` prints machine-readable output:
 
 ```bash
 node flexaccess-keys.mjs generate-auth-key --json
-# {"authorized_key":"mldsa87-sha384:...","fingerprint":"SHA384:...","private_key":"mldsa87-sec:..."}
+# {"fingerprint":"SHA384:...","private_key":"mldsa87-sec:...","public_key_id":"mldsa87-sha384:..."}
 ```
 
 Notes per script:
@@ -91,13 +91,13 @@ Notes per script:
 
 ## Doing it by hand
 
-Each recipe below makes the same private token, authorized-keys entry and
+Each recipe below makes the same private token, public key ID and
 server fingerprint using only the underlying tools. Use one when you are
 building key generation into your own tooling and would rather not ship a
 script. The private token is the 32-byte FIPS 204 seed, as unpadded URL-safe
 base64 (`+` → `-`, `/` → `_`, trailing `=` removed). The SHA-384 of the
 2592-byte public key, encoded the same way, follows `mldsa87-sha384:` in the
-authorized-keys entry and `SHA384:` in the server fingerprint. See
+public key ID and `SHA384:` in the server fingerprint. See
 [key-format.md](key-format.md) for the full format.
 
 Every recipe derives the public key the same way: wrap the seed in the 22-byte
@@ -290,5 +290,5 @@ node flexaccess-keys.mjs show-auth-key --private-key-file client.key
 flexaccess-keys show-auth-key --private-key-file client.key
 ```
 
-Every tool prints the same `mldsa87-sha384:` entry (and, with `--fingerprint`,
+Every tool prints the same `mldsa87-sha384:` public key ID (and, with `--fingerprint`,
 the same `SHA384:` server fingerprint) for the same key file.
