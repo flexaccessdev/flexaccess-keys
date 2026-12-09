@@ -134,12 +134,12 @@ Install a specific release:
 
 ```bash
 # Linux/macOS
-curl -sSL https://flexaccessdev.github.io/flexaccess-keys/install.sh | bash -s v0.2.2
+curl -sSL https://flexaccessdev.github.io/flexaccess-keys/install.sh | bash -s v0.3.0
 ```
 
 ```powershell
 # Windows
-& ([scriptblock]::Create((irm https://flexaccessdev.github.io/flexaccess-keys/install.ps1))) v0.2.2
+& ([scriptblock]::Create((irm https://flexaccessdev.github.io/flexaccess-keys/install.ps1))) v0.3.0
 ```
 
 By default the installer pulls the latest stable release. Use `--prerelease`
@@ -286,7 +286,7 @@ release tag:
 
 ```toml
 [dependencies]
-flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", tag = "v0.2.2", default-features = false }
+flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", tag = "v0.3.0", default-features = false }
 ```
 
 ### Features
@@ -296,23 +296,28 @@ format, ML-DSA-87 operations, secure randomness, and file handling they use.
 ML-DSA-87 comes from AWS-LC through `aws-lc-rs`, which builds AWS-LC's C code
 for the target.
 
-- `commands` adds shared command output helpers and JSON serialization.
-- `cli` adds the standalone binary and implies `commands`.
-
-Applications embedding the shared command helpers can opt in without pulling
-in Clap:
-
-```toml
-flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", features = ["commands"] }
-```
+The library is key management and nothing else: the key format, reading keys
+and authorized-clients files, signing and verifying. What the CLI adds, the
+text of a generated key file, writing it to disk and what each command prints,
+is in the binary and is no part of the library's API.
 
 The primary API consists of:
 
-- `PrivateKey`: generate, parse, serialize, derive a public key, render a
-  client's or a server's key file, and sign an application-defined message;
-- `PrivateKey::check_token` and `TokenError`: whether a text is a private
-  token, and if not, whether it was mistyped (its checksum does not match) or
-  is no private token at all;
+- `PrivateKey`: generate, parse, serialize, derive a public key, and sign an
+  application-defined message;
+- `PrivateKey::check_token`: whether a text is a private token, without
+  expanding its key;
+- `Error`: why something was refused or failed, with a variant or a kind for
+  each failure a caller may need to tell from another. `TokenError` says which
+  token was refused and how (another prefix, not base64url, another length, a
+  checksum that does not match because it was mistyped, the key's other name,
+  or bytes that are no public key); `KeyFileError` says how a key file was
+  refused, which line, and why that line was not read; the other variants are
+  an authorized-clients entry with its line number, a file that could not be
+  read, and a fault of the system or of AWS-LC that says nothing about the
+  key. `Error::token_error` gives the refused token wherever it was read, on
+  its own, in a key file or in an authorized-clients entry. These enums are
+  `#[non_exhaustive]`, so a patch release can add to them;
 - `PublicKey`: parse, serialize, derive its ID and fingerprint, and verify a
   signature;
 - `PublicKeyId`: a public key's SHA-384 as a checksummed `mldsa87-id:` public
@@ -323,21 +328,19 @@ The primary API consists of:
   public key;
 - `AuthorizedClient` and `AuthorizedClients`: authorized-clients entries (a
   public key ID and a comment), parsing, and lookup by public key;
-- private-key and authorized-clients file loaders;
-- shared implementations of the four CLI commands.
+- private-key and authorized-clients file loaders.
 
-The optional `cli` feature enables the standalone binary and its Clap parser;
-the default library feature set remains empty.
+The optional `cli` feature builds the standalone binary, with its Clap parser
+and JSON output; the default library feature set is empty.
 
 ## Versioning
 
 Versions follow Cargo's semver rules for 0.x. A patch release (0.1.0 to 0.1.1)
-is backward compatible with every earlier release of its minor version in two
-things: the public Rust API, which other crates build against, and the key
-format, meaning the key files, public key IDs and server fingerprints that
-earlier releases wrote. The CLI's and scripts' commands, flags and output are
-not covered, and may change in a patch release. A minor release (0.1.x to
-0.2.0) may break any of them, with no compatibility path for what it changes.
+is backward compatible with every earlier release of its minor version: the
+public Rust API, key files, public key IDs and server fingerprints that
+earlier releases wrote, and the CLI's and scripts' commands, flags and
+output all keep working. A minor release (0.1.x to 0.2.0) may break any of
+them, with no compatibility path for what it changes.
 
 ## Consumers
 
