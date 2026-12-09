@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
@@ -66,7 +67,17 @@ fn expand_tilde(path: PathBuf) -> PathBuf {
     }
 }
 
-fn main() -> flexaccess_keys::Result<()> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> flexaccess_keys::Result<()> {
     match Args::parse().command {
         Command::GenerateAuthKey {
             output,

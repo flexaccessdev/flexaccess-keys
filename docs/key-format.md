@@ -18,39 +18,72 @@ A key token is a prefix followed by raw bytes encoded as URL-safe base64
 without padding (RFC 4648 §5, `=` removed):
 
 ```text
-mldsa87-sec:<base64url(32-byte FIPS 204 key-generation seed)>
+mldsa87-sec:<base64url(32-byte FIPS 204 key-generation seed ‖ 4-byte checksum)>
 mldsa87-pub:<base64url(2592-byte ML-DSA-87 public key)>
 ```
 
 The private token holds the seed ξ that FIPS 204 `ML-DSA.KeyGen_internal`
-expands into the key pair, the same seed form RFC 9881 uses in PKCS#8; its
-encoded portion is always 43 characters. The public token holds the raw
-2592-byte public key `pk`; its encoded portion is always 3456 characters.
-Parsers must reject tokens with a missing or unknown prefix, non-base64url
-characters, or a decoded length other than 32 (private) or 2592 (public)
-bytes. Signatures are 4627 bytes.
+expands into the key pair, the same seed form RFC 9881 uses in PKCS#8,
+followed by the seed's [checksum](#checksums); its encoded portion is always
+48 characters. The public token holds the raw 2592-byte public key `pk`; its
+encoded portion is always 3456 characters. Parsers must reject tokens with a
+missing or unknown prefix, non-base64url characters, a decoded length other
+than 36 (private) or 2592 (public) bytes, or, in a private token, a checksum
+that does not match. Signatures are 4627 bytes.
 
 The public token is for programs: it is what a peer sends on the wire next to
 its signature. It is too long to copy by hand, so no file a person edits holds
 one, and the commands print none: people name public keys by their SHA-384
 ([Public key IDs and fingerprints](#public-key-ids-and-fingerprints)).
 
+## Checksums
+
+A person copies two values into a configuration by hand: a private token and a
+[public key ID](#public-key-ids-and-fingerprints). Each ends in a 4-byte
+checksum, so that a mistyped one is refused where it is read, with an error
+that says so, instead of being taken for another key:
+
+```text
+checksum = first 4 bytes of SHA-384(prefix ‖ payload)
+token    = prefix ‖ base64url(payload ‖ checksum)
+```
+
+`prefix` is the token's prefix as ASCII with its colon, `mldsa87-sec:` or
+`mldsa87-id:`, and `payload` is the bytes the token carries: the 32-byte seed,
+or the 48-byte SHA-384 of the public key. The payload and the checksum are
+encoded together as one run of base64url. A parser must recompute the checksum
+and reject a token that carries a different one. Because the prefix is hashed,
+a checksum made for one kind of token is not valid in the other.
+
+A token with a character added or dropped has the wrong length. One with
+characters changed or swapped is accepted only if its 32 checksum bits happen
+to match, a chance of 1 in 2^32. The checksum guards against mistakes, not
+against forgery: anyone can compute it, so a token that passes was copied
+whole, and is worth what its source is worth.
+
+The server fingerprint and the public token carry no checksum, as their
+OpenSSH counterparts, a `SHA256:` fingerprint and a public key line, carry
+none. A mistyped fingerprint names no key, so the client refuses the server it
+was meant to pin; the public token is never typed.
+
 ## Public key IDs and fingerprints
 
-A public key is named by the SHA-384 of its raw 2592-byte encoding, written as
-unpadded base64url; the encoded hash is always 64 characters. The hash is
+A public key is named by the SHA-384 of its raw 2592-byte encoding. The hash is
 written with one of two prefixes, one per role, so that a value made for one
 role is refused in the other:
 
 ```text
-mldsa87-sha384:<hash>    a public key ID: a server lists its clients
-SHA384:<hash>            a server fingerprint: a client pins its server
+mldsa87-id:<base64url(48-byte hash ‖ 4-byte checksum)>    a public key ID: a server lists its clients
+SHA384:<base64url(48-byte hash)>                          a server fingerprint: a client pins its server
 ```
 
-Both forms of one key carry the same hash. A server accepts a client's full
-public key only if the key's public key ID is in the server's
-[authorized-clients document](#authorized-clients-document); a client accepts a
-server's full public key only if it hashes to the server fingerprint the
+Both forms of one key carry the same hash, as unpadded base64url. The server
+fingerprint's encoded portion is always 64 characters. The public key ID adds
+the hash's [checksum](#checksums): its encoded portion is always 70
+characters, the first 64 of which are the fingerprint's. A server accepts a
+client's full public key only if the key's public key ID is in the server's
+[authorized-clients document](#authorized-clients-document); a client accepts
+a server's full public key only if it hashes to the server fingerprint the
 client pinned. A key has no role of its own: any key can be listed, pinned or
 both. The server fingerprint also names a key in logs and UIs. SHA-384 is a
 hash CNSA 2.0 approves, and naming a key by its hash is as strong as naming it
@@ -58,9 +91,13 @@ by the full key, because the hash's second-preimage resistance holds against
 quantum attackers too.
 
 Parsers must reject a missing or different prefix, non-base64url characters,
-or a decoded length other than 48 bytes. A `SHA256:` fingerprint is not one,
-a public key ID is refused where a server fingerprint is expected, and a
-server fingerprint is refused in an authorized-clients document.
+a decoded length other than 52 bytes (public key ID) or 48 bytes (server
+fingerprint), or a public key ID whose checksum does not match. The last of a
+public key ID's 70 characters encodes four unused bits, which must be zero: it
+is `A`, `Q`, `g` or `w`, and any other is rejected. A `SHA256:`
+fingerprint is not one, a public key ID is refused where a server fingerprint
+is expected, and a server fingerprint is refused in an authorized-clients
+document.
 
 A hash match proves only that a key is the one the entry or pin names, so it
 is worth what its source is worth. A client must obtain the server fingerprint
@@ -89,18 +126,18 @@ token, each on a line of its own, with `#` lines explaining them:
 # Public key ID: to authorize this key, add this line to a server's
 # authorized-clients file, optionally followed by a space and a comment
 # naming the client (such as "alice laptop").
-mldsa87-sha384:<hash>
+mldsa87-id:<hash and checksum>
 #
 # Server fingerprint: if this is a server's key, its clients pin this line.
 SHA384:<hash>
 #
 # Private key, keep secret:
-mldsa87-sec:<private seed>
+mldsa87-sec:<private seed and checksum>
 ```
 
 No value line carries anything else, so a person copies any one whole by
 selecting its line, and a program finds any one by its prefix. The
-`mldsa87-sha384:` line on its own is a valid
+`mldsa87-id:` line on its own is a valid
 [authorized-clients](#authorized-clients-document) entry. The file holds no
 [comment](#comments): a comment names a client in the authorized-clients
 document of whoever accepts it, and is written there.
@@ -109,12 +146,12 @@ Parsing rules:
 
 - Each line is trimmed of surrounding whitespace.
 - Blank lines and lines starting with `#` are ignored.
-- Every remaining line starts with `mldsa87-sec:`, `mldsa87-sha384:` or
+- Every remaining line starts with `mldsa87-sec:`, `mldsa87-id:` or
   `SHA384:`; any other line is an error. They may appear in any order.
 - Exactly one `mldsa87-sec:` line must remain; zero or more than one is an
   error.
-- At most one `mldsa87-sha384:` line and at most one `SHA384:` line may
-  remain, and each must hold nothing after the hash. Each must name the public
+- At most one `mldsa87-id:` line and at most one `SHA384:` line may
+  remain, and each must hold nothing after its value. Each must name the public
   key derived from the private token; one naming a different key, such as one
   left stale after the private token was replaced, is an error.
 - The `#` lines and both hash lines are optional: a file containing only the
@@ -137,20 +174,21 @@ entry per line:
 
 ```text
 # clients: a public key ID, then an optional comment
-mldsa87-sha384:<hash> alice laptop
-mldsa87-sha384:<hash> build server
-mldsa87-sha384:<hash>
+mldsa87-id:<hash and checksum> alice laptop
+mldsa87-id:<hash and checksum> build server
+mldsa87-id:<hash and checksum>
 ```
 
 Parsing rules:
 
 - Each line is trimmed; blank lines and lines starting with `#` are ignored.
-- The first whitespace-delimited field is the client's `mldsa87-sha384:`
+- The first whitespace-delimited field is the client's `mldsa87-id:`
   public key ID; everything after it, trimmed, is the entry's comment
   (possibly empty).
 - An invalid public key ID or comment is an error that names the source and
-  line number. A server fingerprint or a public token in place of the public
-  key ID is invalid.
+  line number. A public key ID whose checksum does not match, which was
+  mistyped, is invalid, and so is a server fingerprint or a public token in
+  place of the public key ID.
 - If the same key appears on multiple lines, the last entry wins.
 
 A peer that authenticates sends its full public key with its signature. The

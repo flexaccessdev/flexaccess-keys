@@ -35,14 +35,20 @@ const MIN_NODE = [24, 6];
 const EOL_NODE_MAJORS = new Set([25]);
 
 const PRIVATE_PREFIX = "mldsa87-sec:";
-const PUBLIC_KEY_ID_PREFIX = "mldsa87-sha384:";
+const PUBLIC_KEY_ID_PREFIX = "mldsa87-id:";
 const FINGERPRINT_PREFIX = "SHA384:";
+// A private token and a public key ID end in a checksum: the first bytes of
+// the SHA-384 of the token's prefix and the bytes it protects.
+const CHECKSUM_LENGTH = 4;
 // PKCS#8 for an ML-DSA-87 key in seed form (RFC 9881): the 32-byte seed follows.
 const PKCS8_HEADER = Buffer.from("3034020100300b0609608648016503040313042280" + "20", "hex");
-// 32 bytes encode to 43 characters; the last one carries two zero bits.
-const KEY_B64URL = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
+// A 32-byte seed and its checksum encode to exactly 48 characters.
+const KEY_B64URL = /^[A-Za-z0-9_-]{48}$/;
 // A SHA-384 hash is 48 bytes, which encode to exactly 64 characters.
 const HASH_B64URL = /^[A-Za-z0-9_-]{64}$/;
+// The hash and its checksum encode to 70 characters; the last one carries
+// four zero bits.
+const ID_B64URL = /^[A-Za-z0-9_-]{69}[AQgw]$/;
 
 const USAGE = `Manage shared FlexAccess ML-DSA-87 authentication keys (requires Node.js 24.6+ or 26+)
 
@@ -82,21 +88,48 @@ function expandTilde(path) {
   return path;
 }
 
-// The SHA-384 of the raw public key, written two ways: after
+// A checksummed token: the prefix, then the payload and its checksum as one
+// run of unpadded base64url.
+function checkedToken(prefix, payload) {
+  const checksum = createHash("sha384")
+    .update(prefix)
+    .update(payload)
+    .digest()
+    .subarray(0, CHECKSUM_LENGTH);
+  return prefix + Buffer.concat([payload, checksum]).toString("base64url");
+}
+
+// The bytes a checksummed token protects. The errors never echo the token: it
+// may be a private key.
+function checkedPayload(token, prefix, pattern, length, what, invalid) {
+  const encoded = token.slice(prefix.length);
+  if (!pattern.test(encoded)) {
+    const characters = Math.ceil(((length + CHECKSUM_LENGTH) * 4) / 3);
+    throw invalid(
+      `${what} must be ${characters} base64url characters encoding ${length} bytes ` +
+        `and a ${CHECKSUM_LENGTH}-byte checksum`,
+    );
+  }
+  const payload = Buffer.from(encoded, "base64url").subarray(0, length);
+  if (checkedToken(prefix, payload) !== token) {
+    throw invalid(`${what} checksum does not match: check it for a mistyped character`);
+  }
+  return payload;
+}
+
+// The SHA-384 of the raw public key, written two ways: with a checksum after
 // PUBLIC_KEY_ID_PREFIX as the public key ID a server's authorized-clients
-// file holds,
-// and after FINGERPRINT_PREFIX as the server fingerprint clients pin.
+// file holds, and after FINGERPRINT_PREFIX as the server fingerprint clients
+// pin.
 function keyIds(publicB64) {
-  const hash = createHash("sha384")
-    .update(Buffer.from(publicB64, "base64url"))
-    .digest("base64url");
+  const hash = createHash("sha384").update(Buffer.from(publicB64, "base64url")).digest();
   return {
-    publicKeyId: PUBLIC_KEY_ID_PREFIX + hash,
-    fingerprint: FINGERPRINT_PREFIX + hash,
+    publicKeyId: checkedToken(PUBLIC_KEY_ID_PREFIX, hash),
+    fingerprint: FINGERPRINT_PREFIX + hash.toString("base64url"),
   };
 }
 
-function keyFile(created, ids, seed) {
+function keyFile(created, ids, privateToken) {
   return (
     "# ML-DSA-87 authentication key\n" +
     `# Created: ${rfc3339Utc(created)}\n` +
@@ -110,12 +143,12 @@ function keyFile(created, ids, seed) {
     `${ids.fingerprint}\n` +
     "#\n" +
     "# Private key, keep secret:\n" +
-    `${PRIVATE_PREFIX}${seed}\n`
+    `${privateToken}\n`
   );
 }
 
-function derivePublic(seedB64) {
-  const der = Buffer.concat([PKCS8_HEADER, Buffer.from(seedB64, "base64url")]);
+function derivePublic(seed) {
+  const der = Buffer.concat([PKCS8_HEADER, seed]);
   const privateKey = createPrivateKey({ key: der, format: "der", type: "pkcs8" });
   return createPublicKey(privateKey).export({ format: "jwk" }).pub;
 }
@@ -190,24 +223,25 @@ function generateAuthKey(args) {
     throw new CliError("--json cannot be used with --output");
   }
 
-  // The JWK `priv` of an ML-DSA key is its 32-byte seed; both fields are
-  // already unpadded base64url, the token encoding.
+  // The JWK `priv` of an ML-DSA key is its 32-byte seed, and `pub` its raw
+  // public key, both as unpadded base64url.
   const { privateKey } = generateKeyPairSync("ml-dsa-87");
   const { priv: seed, pub: publicB64 } = privateKey.export({ format: "jwk" });
   const ids = keyIds(publicB64);
+  const privateToken = checkedToken(PRIVATE_PREFIX, Buffer.from(seed, "base64url"));
 
   if (values.json) {
     console.log(
       JSON.stringify({
         fingerprint: ids.fingerprint,
-        private_key: PRIVATE_PREFIX + seed,
+        private_key: privateToken,
         public_key_id: ids.publicKeyId,
       }),
     );
     return;
   }
 
-  const content = keyFile(new Date(), ids, seed);
+  const content = keyFile(new Date(), ids, privateToken);
   if (values.output === undefined || values.output === "-") {
     process.stdout.write(content);
   } else {
@@ -274,22 +308,21 @@ function showAuthKey(args) {
   if (privateLine === undefined) {
     throw new CliError(`No authentication private key found in ${path}`);
   }
-  const seed = privateLine.slice(PRIVATE_PREFIX.length);
-  if (!KEY_B64URL.test(seed)) {
-    throw invalid("ML-DSA-87 private key must be 43 base64url characters encoding 32 bytes");
-  }
+  const seed = checkedPayload(privateLine, PRIVATE_PREFIX, KEY_B64URL, 32, "Private key", invalid);
   const ids = keyIds(derivePublic(seed));
 
   const checks = [
-    ["public key ID", PUBLIC_KEY_ID_PREFIX, "Public key ID", ids.publicKeyId],
-    ["server fingerprint", FINGERPRINT_PREFIX, "Key fingerprint", ids.fingerprint],
+    ["public key ID", ids.publicKeyId],
+    ["server fingerprint", ids.fingerprint],
   ];
-  for (const [kind, prefix, what, expected] of checks) {
+  for (const [kind, expected] of checks) {
     const line = found[kind];
     if (line === undefined) continue;
     if (hasWhitespace(line)) throw invalid(`the ${kind} line must hold nothing else`);
-    if (!HASH_B64URL.test(line.slice(prefix.length))) {
-      throw invalid(`${what} must be 64 base64url characters encoding 48 bytes`);
+    if (kind === "public key ID") {
+      checkedPayload(line, PUBLIC_KEY_ID_PREFIX, ID_B64URL, 48, "Public key ID", invalid);
+    } else if (!HASH_B64URL.test(line.slice(FINGERPRINT_PREFIX.length))) {
+      throw invalid("Key fingerprint must be 64 base64url characters encoding 48 bytes");
     }
     if (line !== expected) {
       throw invalid(

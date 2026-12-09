@@ -74,7 +74,7 @@ atomically. `--json` prints machine-readable output:
 
 ```bash
 node flexaccess-keys.mjs generate-auth-key --json
-# {"fingerprint":"SHA384:...","private_key":"mldsa87-sec:...","public_key_id":"mldsa87-sha384:..."}
+# {"fingerprint":"SHA384:...","private_key":"mldsa87-sec:...","public_key_id":"mldsa87-id:..."}
 ```
 
 Notes per script:
@@ -94,10 +94,12 @@ Notes per script:
 Each recipe below makes the same private token, public key ID and
 server fingerprint using only the underlying tools. Use one when you are
 building key generation into your own tooling and would rather not ship a
-script. The private token is the 32-byte FIPS 204 seed, as unpadded URL-safe
-base64 (`+` → `-`, `/` → `_`, trailing `=` removed). The SHA-384 of the
-2592-byte public key, encoded the same way, follows `mldsa87-sha384:` in the
-public key ID and `SHA384:` in the server fingerprint. See
+script. The private token is the 32-byte FIPS 204 seed followed by its 4-byte
+checksum, as unpadded URL-safe base64 (`+` → `-`, `/` → `_`, trailing `=`
+removed). The SHA-384 of the 2592-byte public key, encoded the same way,
+follows `SHA384:` in the server fingerprint; followed by its own checksum, it
+follows `mldsa87-id:` in the public key ID. A checksum is the first 4 bytes of
+the SHA-384 of the token's prefix and the bytes the token carries. See
 [key-format.md](key-format.md) for the full format.
 
 Every recipe derives the public key the same way: wrap the seed in the 22-byte
@@ -106,7 +108,21 @@ expand it.
 
 ### OpenSSL
 
-Requires OpenSSL 3.5 or newer (ML-DSA support).
+Requires OpenSSL 3.5 or newer (ML-DSA support) and Bash.
+
+Both recipes use this function, which writes a checksummed token: the prefix,
+then the bytes on its input and their checksum as one run of base64.
+
+```bash
+token() {
+  local raw
+  raw=$(openssl base64 -A) && printf '%s' "$1" && {
+    printf '%s' "$raw" | openssl base64 -d -A
+    { printf '%s' "$1"; printf '%s' "$raw" | openssl base64 -d -A; } \
+      | openssl dgst -sha384 -binary | head -c 4
+  } | openssl base64 -A | tr '+/' '-_' | tr -d '='
+}
+```
 
 #### Generate a key
 
@@ -118,16 +134,20 @@ empty input and print a valid-looking hash.
 
 ```bash
 umask 077  # the key file below is created private
-seed=$(openssl rand 32 | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+sec=$(openssl rand 32 | token mldsa87-sec:)
 hash=$(
   set -o pipefail
   {
     printf '\x30\x34\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x13\x04\x22\x80\x20'
-    printf '%s=' "$seed" | tr '_-' '/+' | openssl base64 -d -A
+    printf '%s' "${sec#mldsa87-sec:}" | tr '_-' '/+' | openssl base64 -d -A | head -c 32
   } | openssl pkey -inform DER -pubout -outform DER | tail -c 2592 \
-    | openssl dgst -sha384 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '='
+    | openssl dgst -sha384 -binary | openssl base64 -A
 ) || { hash=; echo "Error: could not derive the public key" >&2; false; }
 ```
+
+`$hash` is the SHA-384 as standard base64: 48 bytes encode to 64 characters
+with no padding, so translating `+` and `/` to `-` and `_` gives the hash as
+the server fingerprint writes it.
 
 To write a private-key file the tooling parses (only the private token line is
 required; the `#` lines and both hash lines are optional). Unlike the
@@ -138,30 +158,38 @@ not in use:
 [ -n "$hash" ] && {
   echo "# ML-DSA-87 authentication key"
   echo "# Created: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "mldsa87-sha384:$hash"
-  echo "SHA384:$hash"
-  echo "mldsa87-sec:$seed"
+  echo "$(printf '%s' "$hash" | openssl base64 -d -A | token mldsa87-id:)"
+  echo "SHA384:$(printf '%s' "$hash" | tr '+/' '-_')"
+  echo "$sec"
 } > client.key
 ```
 
 #### Derive the hash from an existing private token
 
 The equivalent of `show-auth-key` (and, with `SHA384:`, of its
-`--fingerprint`). A 32-byte seed always encodes to 43 base64
-characters, so exactly one `=` restores the padding for decoding.
+`--fingerprint`). The seed and its checksum encode to exactly 48 base64
+characters, so there is no padding to restore; the seed is the first 32 of the
+36 bytes. Writing the seed out as a token again and comparing checks the
+checksum, so a mistyped key is reported instead of being read as another key.
 
 ```bash
 tok=$(grep -m 1 '^[[:space:]]*mldsa87-sec:' client.key | tr -d '[:space:]')
-if hash=$(
+seed() {
+  printf '%s' "${tok#mldsa87-sec:}" | tr '_-' '/+' | openssl base64 -d -A | head -c 32
+}
+if [ "$(seed | token mldsa87-sec:)" != "$tok" ]; then
+  echo "Error: the private key in client.key is mistyped" >&2
+  false
+elif hash=$(
   set -o pipefail
   {
     printf '\x30\x34\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x13\x04\x22\x80\x20'
-    printf '%s=' "${tok#mldsa87-sec:}" | tr '_-' '/+' | openssl base64 -d -A
+    seed
   } | openssl pkey -inform DER -pubout -outform DER | tail -c 2592 \
-    | openssl dgst -sha384 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '='
+    | openssl dgst -sha384 -binary | openssl base64 -A
 ); then
-  echo "mldsa87-sha384:$hash"
-  echo "SHA384:$hash"
+  echo "$(printf '%s' "$hash" | openssl base64 -d -A | token mldsa87-id:)"
+  echo "SHA384:$(printf '%s' "$hash" | tr '+/' '-_')"
 else
   echo "Error: could not derive the public key from client.key" >&2
   false
@@ -172,51 +200,65 @@ fi
 
 The built-in `node:crypto` module supports ML-DSA from Node.js 24.6 with no
 third-party packages, and its JWK export fields (`priv` for the seed, `pub` for
-the public key) are already unpadded URL-safe base64 — the token encoding. Use
-Node.js 24.6 or newer, or 26 or newer (25 is end-of-life), as the
-`flexaccess-keys.mjs` script requires.
+the public key) are unpadded URL-safe base64. Use Node.js 24.6 or newer, or 26
+or newer (25 is end-of-life), as the `flexaccess-keys.mjs` script requires.
 
 #### Generate a key
+
+`token` writes a checksummed token: the prefix, then the payload and its
+checksum as one run of base64url.
 
 ```bash
 node -e '
 const { createHash, generateKeyPairSync } = require("node:crypto");
+const sha384 = (...parts) =>
+  parts.reduce((hash, part) => hash.update(part), createHash("sha384")).digest();
+const token = (prefix, payload) =>
+  prefix +
+  Buffer.concat([payload, sha384(prefix, payload).subarray(0, 4)]).toString("base64url");
+
 const { privateKey } = generateKeyPairSync("ml-dsa-87");
 const jwk = privateKey.export({ format: "jwk" });
-const hash = createHash("sha384")
-  .update(Buffer.from(jwk.pub, "base64url"))
-  .digest("base64url");
-console.log("mldsa87-sha384:" + hash);
-console.log("SHA384:" + hash);
-console.log("mldsa87-sec:" + jwk.priv);
+const hash = sha384(Buffer.from(jwk.pub, "base64url"));
+console.log(token("mldsa87-id:", hash));
+console.log("SHA384:" + hash.toString("base64url"));
+console.log(token("mldsa87-sec:", Buffer.from(jwk.priv, "base64url")));
 '
 ```
 
 #### Derive the hash from an existing private token
 
 As with OpenSSL, rebuild the PKCS#8 DER around the decoded seed and let the
-platform derive the public half:
+platform derive the public half. Writing the seed out as a token again and
+comparing checks the checksum:
 
 ```js
 const { createHash, createPrivateKey, createPublicKey } = require("node:crypto");
 const { readFileSync } = require("node:fs");
+const sha384 = (...parts) =>
+  parts.reduce((hash, part) => hash.update(part), createHash("sha384")).digest();
+const token = (prefix, payload) =>
+  prefix +
+  Buffer.concat([payload, sha384(prefix, payload).subarray(0, 4)]).toString("base64url");
 
 const tok = readFileSync("client.key", "utf8")
   .split("\n")
   .map((line) => line.trim())
   .find((line) => line.startsWith("mldsa87-sec:"));
+const seed = Buffer.from(tok.slice("mldsa87-sec:".length), "base64url").subarray(0, 32);
+if (token("mldsa87-sec:", seed) !== tok) {
+  throw new Error("the private key in client.key is mistyped");
+}
 
 const der = Buffer.concat([
   Buffer.from("3034020100300b060960864801650304031304228020", "hex"),
-  Buffer.from(tok.replace("mldsa87-sec:", ""), "base64url"),
+  seed,
 ]);
 const privateKey = createPrivateKey({ key: der, format: "der", type: "pkcs8" });
 const publicJwk = createPublicKey(privateKey).export({ format: "jwk" });
-const hash = createHash("sha384")
-  .update(Buffer.from(publicJwk.pub, "base64url"))
-  .digest("base64url");
-console.log("mldsa87-sha384:" + hash);
-console.log("SHA384:" + hash);
+const hash = sha384(Buffer.from(publicJwk.pub, "base64url"));
+console.log(token("mldsa87-id:", hash));
+console.log("SHA384:" + hash.toString("base64url"));
 ```
 
 ### Python
@@ -242,7 +284,8 @@ uv run generate.py
 
 #### Generate a key
 
-Save as `generate.py`:
+Save as `generate.py`. `token` writes a checksummed token: the prefix, then
+the payload and its checksum as one run of base64url.
 
 ```python
 import base64
@@ -253,32 +296,50 @@ from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 def b64url(raw):
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
+def token(prefix, payload):
+    checksum = hashlib.sha384(prefix.encode() + payload).digest()[:4]
+    return prefix + b64url(payload + checksum)
+
 seed = secrets.token_bytes(32)
 public = MLDSA87PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
 
-digest = b64url(hashlib.sha384(public).digest())
-print("mldsa87-sha384:" + digest)
-print("SHA384:" + digest)
-print("mldsa87-sec:" + b64url(seed))
+digest = hashlib.sha384(public).digest()
+print(token("mldsa87-id:", digest))
+print("SHA384:" + b64url(digest))
+print(token("mldsa87-sec:", seed))
 ```
 
 #### Derive the hash from an existing private token
 
-Save as `derive.py` and run the same way:
+Save as `derive.py` and run the same way. Writing the seed out as a token
+again and comparing checks the checksum:
 
 ```python
 import base64
 import hashlib
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
+def b64url(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+def token(prefix, payload):
+    checksum = hashlib.sha384(prefix.encode() + payload).digest()[:4]
+    return prefix + b64url(payload + checksum)
+
 with open("client.key") as file:
     tok = next(line for line in map(str.strip, file) if line.startswith("mldsa87-sec:"))
 
-seed = base64.urlsafe_b64decode(tok.removeprefix("mldsa87-sec:") + "=")
+try:
+    seed = base64.urlsafe_b64decode(tok.removeprefix("mldsa87-sec:"))[:32]
+except ValueError:  # not a whole number of base64 groups
+    seed = b""
+if token("mldsa87-sec:", seed) != tok:
+    raise SystemExit("Error: the private key in client.key is mistyped")
+
 public = MLDSA87PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
-digest = base64.urlsafe_b64encode(hashlib.sha384(public).digest()).decode().rstrip("=")
-print("mldsa87-sha384:" + digest)
-print("SHA384:" + digest)
+digest = hashlib.sha384(public).digest()
+print(token("mldsa87-id:", digest))
+print("SHA384:" + b64url(digest))
 ```
 
 ## Cross-checking
@@ -290,5 +351,5 @@ node flexaccess-keys.mjs show-auth-key --private-key-file client.key
 flexaccess-keys show-auth-key --private-key-file client.key
 ```
 
-Every tool prints the same `mldsa87-sha384:` public key ID (and, with `--fingerprint`,
+Every tool prints the same `mldsa87-id:` public key ID (and, with `--fingerprint`,
 the same `SHA384:` server fingerprint) for the same key file.

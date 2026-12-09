@@ -1,10 +1,14 @@
 //! Shared ML-DSA-87 authentication keys for FlexAccess applications.
 //!
 //! This crate owns the app-independent `mldsa87-sec:` / `mldsa87-pub:` key
-//! format, `mldsa87-sha384:` public key IDs and `SHA384:` fingerprints,
+//! format, `mldsa87-id:` public key IDs and `SHA384:` fingerprints,
 //! key-file rendering, authorized-clients parsing, and raw signing and
 //! verification. Applications remain responsible for their own
 //! domain-separated authentication transcripts and wire protocols.
+//!
+//! The two values a person copies into a configuration by hand, the private
+//! token and the public key ID, each end in a [`CHECKSUM_LENGTH`]-byte
+//! checksum, so a mistyped one is refused where it is read.
 //!
 //! ML-DSA-87 (FIPS 204) is the CNSA 2.0 signature algorithm. The private key
 //! is stored as the 32-byte FIPS 204 key-generation seed, so a key file stays
@@ -20,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aws_lc_rs::digest::{SHA384, digest};
+use aws_lc_rs::digest::{Context, SHA384, digest};
 use aws_lc_rs::signature::{KeyPair, ML_DSA_87, ML_DSA_87_SIGNING, ParsedPublicKey, PqdsaKeyPair};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
 use zeroize::Zeroizing;
@@ -31,6 +35,9 @@ pub const PUBLIC_KEY_PREFIX: &str = "mldsa87-pub:";
 pub const SEED_LENGTH: usize = 32;
 pub const PUBLIC_KEY_LENGTH: usize = 2592;
 pub const SIGNATURE_LENGTH: usize = 4627;
+/// The checksum that ends a private token and a public key ID: the first
+/// bytes of the SHA-384 of the token's prefix and the bytes it protects.
+pub const CHECKSUM_LENGTH: usize = 4;
 
 /// The prefix of a public key's [`Fingerprint`] as a server fingerprint,
 /// which clients pin.
@@ -38,7 +45,7 @@ pub const FINGERPRINT_PREFIX: &str = "SHA384:";
 /// The prefix of a [`PublicKeyId`], which a server keeps in its
 /// authorized-clients file. It differs from [`FINGERPRINT_PREFIX`] so that
 /// neither can be pasted in place of the other.
-pub const PUBLIC_KEY_ID_PREFIX: &str = "mldsa87-sha384:";
+pub const PUBLIC_KEY_ID_PREFIX: &str = "mldsa87-id:";
 
 pub type Seed = [u8; SEED_LENGTH];
 pub type PublicKeyBytes = [u8; PUBLIC_KEY_LENGTH];
@@ -95,6 +102,62 @@ impl std::error::Error for Error {
             Self::Invalid(_) | Self::FileExists(_) => None,
         }
     }
+}
+
+/// The checksum of `payload` in a token that starts with `prefix`.
+fn checksum(prefix: &str, payload: &[u8]) -> [u8; CHECKSUM_LENGTH] {
+    let mut context = Context::new(&SHA384);
+    context.update(prefix.as_bytes());
+    context.update(payload);
+    context.finish().as_ref()[..CHECKSUM_LENGTH]
+        .try_into()
+        .expect("SHA-384 is longer than the checksum")
+}
+
+/// Write a checksummed token: `prefix`, then `payload` and its checksum as
+/// one run of unpadded base64url.
+fn encode_checked(prefix: &str, payload: &[u8]) -> String {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(payload.len() + CHECKSUM_LENGTH));
+    bytes.extend_from_slice(payload);
+    bytes.extend_from_slice(&checksum(prefix, payload));
+    let mut token = String::from(prefix);
+    BASE64.encode_string(bytes.as_slice(), &mut token);
+    token
+}
+
+/// Read the `N` bytes a checksummed token protects. `what` names the token
+/// in errors, which never echo it or any character of it: it may be a
+/// private key.
+fn decode_checked<const N: usize>(
+    token: &str,
+    prefix: &str,
+    what: &str,
+) -> Result<Zeroizing<[u8; N]>> {
+    let encoded = token
+        .strip_prefix(prefix)
+        .ok_or_else(|| Error::Invalid(format!("{what} must start with '{prefix}'")))?;
+    let bytes = Zeroizing::new(
+        BASE64
+            .decode(encoded)
+            .map_err(|_| Error::Invalid(format!("{what} is not valid base64url")))?,
+    );
+    if bytes.len() != N + CHECKSUM_LENGTH {
+        return Err(Error::Invalid(format!(
+            "{what} must decode to {} bytes ({N} bytes and a {CHECKSUM_LENGTH}-byte checksum), \
+             got {}",
+            N + CHECKSUM_LENGTH,
+            bytes.len()
+        )));
+    }
+    let (payload, check) = bytes.split_at(N);
+    if check != checksum(prefix, payload) {
+        return Err(Error::Invalid(format!(
+            "{what} checksum does not match: check it for a mistyped character"
+        )));
+    }
+    let mut decoded = Zeroizing::new([0; N]);
+    decoded.copy_from_slice(payload);
+    Ok(decoded)
 }
 
 /// A validated ML-DSA-87 public key.
@@ -184,7 +247,8 @@ const FINGERPRINT_LENGTH: usize = 48;
 /// fingerprint is as strong as pinning the key itself: its second-preimage
 /// resistance holds against quantum attackers too, so a peer that presents
 /// its full key can be checked against the 71-character fingerprint a person
-/// entered.
+/// entered. Like an OpenSSH `SHA256:` fingerprint it carries no checksum: a
+/// mistyped one names no key, and the server it was meant to pin is refused.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Fingerprint([u8; FINGERPRINT_LENGTH]);
 
@@ -192,25 +256,6 @@ impl Fingerprint {
     /// Whether `public_key` is the key this fingerprint names.
     pub fn matches(&self, public_key: &PublicKey) -> bool {
         public_key.fingerprint() == *self
-    }
-}
-
-impl Fingerprint {
-    /// Decode the SHA-384 after `prefix`; `what` names the text in errors.
-    fn decode(text: &str, prefix: &str, what: &str) -> Result<Self> {
-        let encoded = text
-            .strip_prefix(prefix)
-            .ok_or_else(|| Error::Invalid(format!("{what} must start with '{prefix}'")))?;
-        let bytes = BASE64
-            .decode(encoded)
-            .map_err(|error| Error::Invalid(format!("{what} is not valid base64url: {error}")))?;
-        let hash = bytes.try_into().map_err(|bytes: Vec<u8>| {
-            Error::Invalid(format!(
-                "{what} must decode to {FINGERPRINT_LENGTH} bytes, got {}",
-                bytes.len()
-            ))
-        })?;
-        Ok(Self(hash))
     }
 }
 
@@ -227,7 +272,21 @@ impl FromStr for Fingerprint {
                  '{FINGERPRINT_PREFIX}'"
             )));
         }
-        Self::decode(text, FINGERPRINT_PREFIX, "Key fingerprint")
+        let encoded = text.strip_prefix(FINGERPRINT_PREFIX).ok_or_else(|| {
+            Error::Invalid(format!(
+                "Key fingerprint must start with '{FINGERPRINT_PREFIX}'"
+            ))
+        })?;
+        let bytes = BASE64.decode(encoded).map_err(|error| {
+            Error::Invalid(format!("Key fingerprint is not valid base64url: {error}"))
+        })?;
+        let hash = bytes.try_into().map_err(|bytes: Vec<u8>| {
+            Error::Invalid(format!(
+                "Key fingerprint must decode to {FINGERPRINT_LENGTH} bytes, got {}",
+                bytes.len()
+            ))
+        })?;
+        Ok(Self(hash))
     }
 }
 
@@ -246,10 +305,11 @@ impl fmt::Debug for Fingerprint {
 }
 
 /// A public key's ID: the SHA-384 of the raw ML-DSA-87 public key, the hash
-/// its [`Fingerprint`] holds, written `mldsa87-sha384:` and 64 unpadded
-/// base64url characters. A client gives its key's ID to a server, which lists
-/// it among its [`AuthorizedClients`]; a server fingerprint is refused in its
-/// place.
+/// its [`Fingerprint`] holds, and a checksum, written `mldsa87-id:` and 70
+/// unpadded base64url characters, the first 64 of which are the
+/// fingerprint's. A client gives its key's ID to a server, which lists it
+/// among its [`AuthorizedClients`]; a server fingerprint is refused in its
+/// place, and so is an ID whose checksum does not match, which was mistyped.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PublicKeyId(Fingerprint);
 
@@ -271,8 +331,9 @@ impl From<Fingerprint> for PublicKeyId {
     }
 }
 
-/// Parse a public key ID, `mldsa87-sha384:` and the hash. A server
-/// fingerprint naming the same key is refused: it is for clients to pin.
+/// Parse a public key ID, `mldsa87-id:` and the hash with its checksum. A
+/// server fingerprint naming the same key is refused: it is for clients to
+/// pin.
 impl FromStr for PublicKeyId {
     type Err = Error;
 
@@ -283,13 +344,14 @@ impl FromStr for PublicKeyId {
                  public key ID starts with '{PUBLIC_KEY_ID_PREFIX}'"
             )));
         }
-        Fingerprint::decode(text, PUBLIC_KEY_ID_PREFIX, "Public key ID").map(Self)
+        let hash = decode_checked(text, PUBLIC_KEY_ID_PREFIX, "Public key ID")?;
+        Ok(Self(Fingerprint(*hash)))
     }
 }
 
 impl fmt::Display for PublicKeyId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{PUBLIC_KEY_ID_PREFIX}{}", BASE64.encode(self.0.0))
+        f.write_str(&encode_checked(PUBLIC_KEY_ID_PREFIX, &self.0.0))
     }
 }
 
@@ -345,8 +407,9 @@ impl PrivateKey {
         PublicKey(Box::new(bytes))
     }
 
+    /// The private token: `mldsa87-sec:`, then the seed and its checksum.
     pub fn to_token(&self) -> String {
-        format!("{PRIVATE_KEY_PREFIX}{}", BASE64.encode(self.seed()))
+        encode_checked(PRIVATE_KEY_PREFIX, self.seed())
     }
 
     /// Sign an application-defined domain-separated message. The signature
@@ -391,21 +454,8 @@ impl FromStr for PrivateKey {
     type Err = Error;
 
     fn from_str(token: &str) -> Result<Self> {
-        let encoded = token.strip_prefix(PRIVATE_KEY_PREFIX).ok_or_else(|| {
-            Error::Invalid(format!(
-                "Private key must start with '{PRIVATE_KEY_PREFIX}'"
-            ))
-        })?;
-        let bytes = Zeroizing::new(BASE64.decode(encoded).map_err(|error| {
-            Error::Invalid(format!("Private key is not valid base64url: {error}"))
-        })?);
-        let seed: &Seed = bytes.as_slice().try_into().map_err(|_| {
-            Error::Invalid(format!(
-                "ML-DSA-87 private key must decode to {SEED_LENGTH} bytes, got {}",
-                bytes.len()
-            ))
-        })?;
-        Self::from_seed(seed)
+        let seed: Zeroizing<Seed> = decode_checked(token, PRIVATE_KEY_PREFIX, "Private key")?;
+        Self::from_seed(&seed)
     }
 }
 
@@ -505,7 +555,7 @@ impl fmt::Debug for AuthorizedClients {
 
 /// Parse a bare private-key token or a complete key file. Besides `#` lines
 /// and blank lines, a file holds exactly one `mldsa87-sec:` line and at most
-/// one `mldsa87-sha384:` public key ID line and one `SHA384:` fingerprint
+/// one `mldsa87-id:` public key ID line and one `SHA384:` fingerprint
 /// line, each of which must name that private key's public key and nothing
 /// else.
 pub fn parse_private_key(content: &str, origin: &str) -> Result<PrivateKey> {
@@ -590,7 +640,7 @@ pub fn load_private_key(path: &Path) -> Result<PrivateKey> {
 
 /// Parse an authorized-clients document. Blank lines and lines whose first
 /// non-whitespace character is `#` are ignored. The first whitespace-delimited
-/// field is the client's `mldsa87-sha384:` public key ID; the rest is its
+/// field is the client's `mldsa87-id:` public key ID; the rest is its
 /// optional comment.
 pub fn parse_authorized_clients(content: &str, origin: &str) -> Result<AuthorizedClients> {
     let mut clients = HashMap::new();
@@ -805,7 +855,7 @@ mod tests {
         let private_token = private_key.to_token();
         let public_token = private_key.public_key().to_token();
 
-        assert_eq!(private_token.len(), PRIVATE_KEY_PREFIX.len() + 43);
+        assert_eq!(private_token.len(), PRIVATE_KEY_PREFIX.len() + 48);
         assert_eq!(public_token.len(), PUBLIC_KEY_PREFIX.len() + 3456);
         assert_eq!(
             PrivateKey::from_str(&private_token).unwrap().to_token(),
@@ -818,13 +868,132 @@ mod tests {
     }
 
     /// The seed expands to the key the other FIPS 204 implementations derive
-    /// (Python `cryptography` and Node.js, which the key scripts use).
+    /// (Python `cryptography` and Node.js, which the key scripts use), and the
+    /// checksums are the ones the key scripts compute.
     #[test]
-    fn seed_expansion_matches_other_implementations() {
+    fn tokens_match_other_implementations() {
+        let private_key = key(42);
+        let public_key = private_key.public_key();
         assert_eq!(
-            key(42).public_key().fingerprint().to_string(),
+            public_key.fingerprint().to_string(),
             "SHA384:_5PxdZN4c1bbILDQ2xYqCdlR7RkSmyHgsGwAsW-IQyc8HwliX01KUeAhxbp1EUT3"
         );
+        assert_eq!(
+            public_key.id().to_string(),
+            "mldsa87-id:_5PxdZN4c1bbILDQ2xYqCdlR7RkSmyHgsGwAsW-IQyc8HwliX01KUeAhxbp1EUT30LN67w"
+        );
+        assert_eq!(
+            private_key.to_token(),
+            "mldsa87-sec:KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKiqrfsyD"
+        );
+    }
+
+    /// Every way of mistyping one character of `token`, or of swapping two
+    /// neighbors, that leaves it a different text.
+    fn typos(token: &str, prefix: &str) -> Vec<String> {
+        const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let encoded: Vec<char> = token.strip_prefix(prefix).unwrap().chars().collect();
+        let rebuild = |chars: &[char]| format!("{prefix}{}", chars.iter().collect::<String>());
+        let mut typos = Vec::new();
+        for index in 0..encoded.len() {
+            for replacement in ALPHABET.chars().filter(|&other| other != encoded[index]) {
+                let mut mistyped = encoded.clone();
+                mistyped[index] = replacement;
+                typos.push(rebuild(&mistyped));
+            }
+            if index + 1 < encoded.len() && encoded[index] != encoded[index + 1] {
+                let mut swapped = encoded.clone();
+                swapped.swap(index, index + 1);
+                typos.push(rebuild(&swapped));
+            }
+        }
+        typos
+    }
+
+    /// A private token or a public key ID with one character mistyped, or two
+    /// swapped, is refused, and the error never echoes a private token.
+    #[test]
+    fn checksums_refuse_mistyped_tokens() {
+        let private_key = key(42);
+        let token = private_key.to_token();
+        let id = private_key.public_key().id().to_string();
+
+        let mistyped_tokens = typos(&token, PRIVATE_KEY_PREFIX);
+        assert!(mistyped_tokens.len() > 48 * 63);
+        for mistyped in mistyped_tokens {
+            let error = PrivateKey::from_str(&mistyped).unwrap_err().to_string();
+            assert!(!error.contains(&mistyped[PRIVATE_KEY_PREFIX.len()..]));
+        }
+        let mistyped_ids = typos(&id, PUBLIC_KEY_ID_PREFIX);
+        assert!(mistyped_ids.len() > 70 * 63);
+        for mistyped in mistyped_ids {
+            assert!(mistyped.parse::<PublicKeyId>().is_err(), "{mistyped}");
+        }
+
+        let encoded = &token[PRIVATE_KEY_PREFIX.len()..];
+        let mistyped = format!(
+            "{PRIVATE_KEY_PREFIX}{}{encoded}",
+            if encoded.starts_with('A') { 'B' } else { 'A' }
+        );
+        let mistyped = &mistyped[..token.len()];
+        let error = PrivateKey::from_str(mistyped).unwrap_err().to_string();
+        assert!(error.contains("checksum does not match"), "{error}");
+        let error = parse_private_key(mistyped, "fixture")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("fixture"), "{error}");
+        assert!(error.contains("checksum does not match"), "{error}");
+
+        // With a character dropped, or one that is not base64url, the error
+        // names no character of the token.
+        let dropped = &token[..token.len() - 1];
+        for mangled in [dropped.to_string(), format!("{dropped}!")] {
+            let error = PrivateKey::from_str(&mangled).unwrap_err().to_string();
+            assert!(
+                error == "Private key is not valid base64url"
+                    || error
+                        == "Private key must decode to 36 bytes (32 bytes and a 4-byte \
+                            checksum), got 35",
+                "{error}"
+            );
+        }
+
+        let mut mistyped = id.clone();
+        let last = if id.ends_with('A') { 'Q' } else { 'A' };
+        mistyped.replace_range(id.len() - 1.., &last.to_string());
+        let error = parse_authorized_clients(&format!("{mistyped} alice"), "fixture")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("fixture:1"), "{error}");
+        assert!(error.contains("checksum does not match"), "{error}");
+    }
+
+    /// A checksum is bound to its token's prefix, and a hash or a seed with
+    /// no checksum is not a token: neither the fingerprint's hash under the
+    /// public key ID's prefix, nor a bare seed.
+    #[test]
+    fn rejects_tokens_without_their_own_checksum() {
+        let private_key = key(42);
+        let fingerprint = private_key.public_key().fingerprint().to_string();
+        let hash = fingerprint.strip_prefix(FINGERPRINT_PREFIX).unwrap();
+        let error = format!("{PUBLIC_KEY_ID_PREFIX}{hash}")
+            .parse::<PublicKeyId>()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("must decode to 52 bytes"), "{error}");
+        assert!(error.contains("got 48"), "{error}");
+
+        let bare_seed = format!("{PRIVATE_KEY_PREFIX}{}", BASE64.encode(private_key.seed()));
+        let error = PrivateKey::from_str(&bare_seed).unwrap_err().to_string();
+        assert!(error.contains("must decode to 36 bytes"), "{error}");
+        assert!(error.contains("got 32"), "{error}");
+
+        // The seed's checksum under another prefix is not the token's.
+        let mut bytes = private_key.seed().to_vec();
+        bytes.extend_from_slice(&checksum(PUBLIC_KEY_ID_PREFIX, private_key.seed()));
+        let other = format!("{PRIVATE_KEY_PREFIX}{}", BASE64.encode(bytes));
+        let error = PrivateKey::from_str(&other).unwrap_err().to_string();
+        assert!(error.contains("checksum does not match"), "{error}");
     }
 
     #[test]
@@ -907,7 +1076,9 @@ mod tests {
             .unwrap()
             .to_string();
 
-        assert_eq!(entry, format!("{PUBLIC_KEY_ID_PREFIX}{encoded}"));
+        // The ID is the fingerprint's hash followed by the ID's checksum.
+        assert!(entry.starts_with(&format!("{PUBLIC_KEY_ID_PREFIX}{encoded}")));
+        assert_eq!(entry.len(), PUBLIC_KEY_ID_PREFIX.len() + 70);
         assert_eq!(entry.parse::<PublicKeyId>().unwrap(), id);
         assert_eq!(id, PublicKeyId::from(fingerprint));
         assert_eq!(id.fingerprint(), fingerprint);
@@ -1023,16 +1194,16 @@ mod tests {
     fn key_file_rejects_other_lines_without_echoing_them() {
         let private_key = key(42);
         let token = private_key.to_token();
-        let seed = token.strip_prefix(PRIVATE_KEY_PREFIX).unwrap();
+        let encoded = token.strip_prefix(PRIVATE_KEY_PREFIX).unwrap();
         for content in [
-            format!("{seed}\n{token}\n"),
+            format!("{encoded}\n{token}\n"),
             format!("# Public key: x\n{}\n{token}\n", private_key.public_key()),
         ] {
             let error = parse_private_key(&content, "fixture")
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("none of"), "{error}");
-            assert!(!error.contains(seed), "{error}");
+            assert!(!error.contains(encoded), "{error}");
         }
     }
 
