@@ -119,12 +119,12 @@ Install a specific release:
 
 ```bash
 # Linux/macOS
-curl -sSL https://flexaccessdev.github.io/flexaccess-keys/install.sh | bash -s v0.2.0
+curl -sSL https://flexaccessdev.github.io/flexaccess-keys/install.sh | bash -s v0.2.1
 ```
 
 ```powershell
 # Windows
-& ([scriptblock]::Create((irm https://flexaccessdev.github.io/flexaccess-keys/install.ps1))) v0.2.0
+& ([scriptblock]::Create((irm https://flexaccessdev.github.io/flexaccess-keys/install.ps1))) v0.2.1
 ```
 
 By default the installer pulls the latest stable release. Use `--prerelease`
@@ -248,7 +248,7 @@ release tag:
 
 ```toml
 [dependencies]
-flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", tag = "v0.2.0", default-features = false }
+flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", tag = "v0.2.1", default-features = false }
 ```
 
 ### Features
@@ -272,6 +272,9 @@ The primary API consists of:
 
 - `PrivateKey`: generate, parse, serialize, derive a public key, and sign an
   application-defined message;
+- `PrivateKey::check_token` and `TokenError`: whether a text is a private
+  token, and if not, whether it was mistyped (its checksum does not match) or
+  is no private token at all;
 - `PublicKey`: parse, serialize, derive its ID and fingerprint, and verify a
   signature;
 - `PublicKeyId`: a public key's SHA-384 as a checksummed `mldsa87-id:` public
