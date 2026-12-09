@@ -4,8 +4,14 @@
 // with ML-DSA in node:crypto). No packages to install.
 //
 // Usage:
-//   node flexaccess-keys.mjs generate-auth-key [-o FILE [--force]] [--json]
-//   node flexaccess-keys.mjs show-auth-key --private-key-file FILE [--fingerprint] [--json]
+//   node flexaccess-keys.mjs generate-client-key [-o FILE [--force]] [--json]
+//   node flexaccess-keys.mjs generate-server-key [-o FILE [--force]] [--json]
+//   node flexaccess-keys.mjs show-client-key --private-key-file FILE [--json]
+//   node flexaccess-keys.mjs show-server-key --private-key-file FILE [--json]
+//
+// A client's key is named by its public key ID, which a server lists among
+// its authorized clients; a server's key by its server fingerprint, which its
+// clients pin. Each command gives only the one its role uses.
 //
 // Commands, flags, and output match the flexaccess-keys binary; see
 // https://github.com/flexaccessdev/flexaccess-keys/blob/main/docs/key-format.md
@@ -53,22 +59,28 @@ const ID_B64URL = /^[A-Za-z0-9_-]{69}[AQgw]$/;
 const USAGE = `Manage shared FlexAccess ML-DSA-87 authentication keys (requires Node.js 24.6+ or 26+)
 
 Usage:
-  flexaccess-keys.mjs generate-auth-key [-o FILE [--force]] [--json]
-  flexaccess-keys.mjs show-auth-key --private-key-file FILE [--fingerprint] [--json]
+  flexaccess-keys.mjs generate-client-key [-o FILE [--force]] [--json]
+  flexaccess-keys.mjs generate-server-key [-o FILE [--force]] [--json]
+  flexaccess-keys.mjs show-client-key --private-key-file FILE [--json]
+  flexaccess-keys.mjs show-server-key --private-key-file FILE [--json]
 
-generate-auth-key: generate an ML-DSA-87 authentication private key
+generate-client-key: generate a client's ML-DSA-87 authentication private key,
+                     with the public key ID a server lists among its
+                     authorized clients
+generate-server-key: generate a server's ML-DSA-87 authentication private key,
+                     with the server fingerprint its clients pin
   -o, --output FILE    Path where the private key file is saved ("-" means stdout)
       --force          Overwrite an existing output file
-      --json           Print the public key ID, server fingerprint and
-                       private key as JSON
+      --json           Print the public key ID (client) or server
+                       fingerprint (server) and the private key as JSON
 
-show-auth-key: print a private key file's public key ID, to add to a
-               server's authorized-clients file
+show-client-key: print a client private key file's public key ID, to add to a
+                 server's authorized-clients file
+show-server-key: print a server private key file's server fingerprint, for its
+                 clients to pin
       --private-key-file FILE  Path to the ML-DSA-87 authentication private key file
-      --fingerprint            Print the key's server fingerprint, which clients
-                               pin, instead of its public key ID
-      --json                   Print the public key ID (or server
-                               fingerprint) as JSON
+      --json                   Print the public key ID (client) or server
+                               fingerprint (server) as JSON
 `;
 
 class CliError extends Error {}
@@ -129,18 +141,24 @@ function keyIds(publicB64) {
   };
 }
 
-function keyFile(created, ids, privateToken) {
+// A key file for `role`, "client" or "server", holding the one name of the
+// key that role uses: a client's public key ID or a server's fingerprint.
+function keyFile(role, created, ids, privateToken) {
+  const [explanation, name] =
+    role === "client"
+      ? [
+          "# Public key ID: to authorize this client, add this line to a server's\n" +
+            "# authorized-clients file, optionally followed by a space and a comment\n" +
+            '# naming the client (such as "alice laptop").\n',
+          ids.publicKeyId,
+        ]
+      : ["# Server fingerprint: this server's clients pin this line.\n", ids.fingerprint];
   return (
-    "# ML-DSA-87 authentication key\n" +
+    `# ML-DSA-87 ${role} authentication key\n` +
     `# Created: ${rfc3339Utc(created)}\n` +
     "#\n" +
-    "# Public key ID: to authorize this key, add this line to a server's\n" +
-    "# authorized-clients file, optionally followed by a space and a comment\n" +
-    '# naming the client (such as "alice laptop").\n' +
-    `${ids.publicKeyId}\n` +
-    "#\n" +
-    "# Server fingerprint: if this is a server's key, its clients pin this line.\n" +
-    `${ids.fingerprint}\n` +
+    explanation +
+    `${name}\n` +
     "#\n" +
     "# Private key, keep secret:\n" +
     `${privateToken}\n`
@@ -209,7 +227,7 @@ function parse(args, options) {
   }
 }
 
-function generateAuthKey(args) {
+function generateKey(role, args) {
   const { values, positionals } = parse(args, {
     output: { type: "string", short: "o" },
     force: { type: "boolean" },
@@ -231,17 +249,18 @@ function generateAuthKey(args) {
   const privateToken = checkedToken(PRIVATE_PREFIX, Buffer.from(seed, "base64url"));
 
   if (values.json) {
+    // Fields in the binary's order, which sorts them.
     console.log(
-      JSON.stringify({
-        fingerprint: ids.fingerprint,
-        private_key: privateToken,
-        public_key_id: ids.publicKeyId,
-      }),
+      JSON.stringify(
+        role === "client"
+          ? { private_key: privateToken, public_key_id: ids.publicKeyId }
+          : { fingerprint: ids.fingerprint, private_key: privateToken },
+      ),
     );
     return;
   }
 
-  const content = keyFile(new Date(), ids, privateToken);
+  const content = keyFile(role, new Date(), ids, privateToken);
   if (values.output === undefined || values.output === "-") {
     process.stdout.write(content);
   } else {
@@ -249,10 +268,9 @@ function generateAuthKey(args) {
   }
 }
 
-function showAuthKey(args) {
+function showKey(role, args) {
   const { values, positionals } = parse(args, {
     "private-key-file": { type: "string" },
-    fingerprint: { type: "boolean" },
     json: { type: "boolean" },
     help: { type: "boolean", short: "h" },
   });
@@ -331,22 +349,26 @@ function showAuthKey(args) {
     }
   }
 
-  if (values.fingerprint) {
-    console.log(values.json ? JSON.stringify({ fingerprint: ids.fingerprint }) : ids.fingerprint);
-  } else {
+  if (role === "client") {
     console.log(
       values.json ? JSON.stringify({ public_key_id: ids.publicKeyId }) : ids.publicKeyId,
     );
+  } else {
+    console.log(values.json ? JSON.stringify({ fingerprint: ids.fingerprint }) : ids.fingerprint);
   }
 }
 
 function main(argv) {
   const [command, ...args] = argv;
   switch (command) {
-    case "generate-auth-key":
-      return generateAuthKey(args);
-    case "show-auth-key":
-      return showAuthKey(args);
+    case "generate-client-key":
+      return generateKey("client", args);
+    case "generate-server-key":
+      return generateKey("server", args);
+    case "show-client-key":
+      return showKey("client", args);
+    case "show-server-key":
+      return showKey("server", args);
     case "-h":
     case "--help":
     case "help":
