@@ -70,12 +70,18 @@ from cryptography.exceptions import UnsupportedAlgorithm  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey  # noqa: E402
 
 PRIVATE_PREFIX = "mldsa87-sec:"
-PUBLIC_KEY_ID_PREFIX = "mldsa87-sha384:"
+PUBLIC_KEY_ID_PREFIX = "mldsa87-id:"
 FINGERPRINT_PREFIX = "SHA384:"
-# 32 bytes encode to 43 characters; the last one carries two zero bits.
-KEY_B64URL = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
+# A private token and a public key ID end in a checksum: the first bytes of
+# the SHA-384 of the token's prefix and the bytes it protects.
+CHECKSUM_LENGTH = 4
+# A 32-byte seed and its checksum encode to exactly 48 characters.
+KEY_B64URL = re.compile(r"[A-Za-z0-9_-]{48}")
 # A SHA-384 hash is 48 bytes, which encode to exactly 64 characters.
 HASH_B64URL = re.compile(r"[A-Za-z0-9_-]{64}")
+# The hash and its checksum encode to 70 characters; the last one carries
+# four zero bits.
+ID_B64URL = re.compile(r"[A-Za-z0-9_-]{69}[AQgw]")
 # Whitespace as the reference parser (Rust's `char::is_whitespace`) sees it:
 # Unicode White_Space. Python's str.strip() and str.isspace() also count
 # U+001C..U+001F.
@@ -94,14 +100,37 @@ def b64url(raw):
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
+def checked_token(prefix, payload):
+    """A checksummed token: the prefix, then the payload and its checksum as
+    one run of unpadded base64url."""
+    checksum = hashlib.sha384(prefix.encode() + payload).digest()[:CHECKSUM_LENGTH]
+    return prefix + b64url(payload + checksum)
+
+
+def checked_payload(token, prefix, pattern, length, what, invalid):
+    """The bytes a checksummed token protects. The errors never echo the
+    token: it may be a private key."""
+    encoded = token[len(prefix):]
+    if not pattern.fullmatch(encoded):
+        characters = -((length + CHECKSUM_LENGTH) * 4 // -3)
+        raise invalid(
+            f"{what} must be {characters} base64url characters encoding {length} bytes "
+            f"and a {CHECKSUM_LENGTH}-byte checksum"
+        )
+    payload = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))[:length]
+    if checked_token(prefix, payload) != token:
+        raise invalid(f"{what} checksum does not match: check it for a mistyped character")
+    return payload
+
+
 def key_ids(private_key):
-    """The SHA-384 of the raw public key, written two ways: after
-    PUBLIC_KEY_ID_PREFIX as the public key ID a server's authorized-clients
-    file holds, and after FINGERPRINT_PREFIX as the server fingerprint
-    clients pin."""
+    """The SHA-384 of the raw public key, written two ways: with a checksum
+    after PUBLIC_KEY_ID_PREFIX as the public key ID a server's
+    authorized-clients file holds, and after FINGERPRINT_PREFIX as the server
+    fingerprint clients pin."""
     raw = private_key.public_key().public_bytes_raw()
-    digest = b64url(hashlib.sha384(raw).digest())
-    return PUBLIC_KEY_ID_PREFIX + digest, FINGERPRINT_PREFIX + digest
+    digest = hashlib.sha384(raw).digest()
+    return checked_token(PUBLIC_KEY_ID_PREFIX, digest), FINGERPRINT_PREFIX + b64url(digest)
 
 
 def private_key_from_seed(seed):
@@ -182,7 +211,7 @@ def generate_auth_key(args):
     # The private key is stored as its FIPS 204 seed.
     seed = secrets.token_bytes(32)
     private_key = private_key_from_seed(seed)
-    private_token = PRIVATE_PREFIX + b64url(seed)
+    private_token = checked_token(PRIVATE_PREFIX, seed)
     public_key_id, fingerprint = key_ids(private_key)
 
     if args.json:
@@ -250,24 +279,19 @@ def show_auth_key(args):
     private_line = found.get("private key")
     if private_line is None:
         raise CliError(f"No authentication private key found in {path}")
-    encoded = private_line[len(PRIVATE_PREFIX):]
-    if not KEY_B64URL.fullmatch(encoded):
-        raise invalid("ML-DSA-87 private key must be 43 base64url characters encoding 32 bytes")
-    seed = base64.urlsafe_b64decode(encoded + "=")
+    seed = checked_payload(private_line, PRIVATE_PREFIX, KEY_B64URL, 32, "Private key", invalid)
     public_key_id, fingerprint = key_ids(private_key_from_seed(seed))
 
-    checks = (
-        ("public key ID", PUBLIC_KEY_ID_PREFIX, "Public key ID", public_key_id),
-        ("server fingerprint", FINGERPRINT_PREFIX, "Key fingerprint", fingerprint),
-    )
-    for kind, prefix, what, expected in checks:
+    for kind, expected in (("public key ID", public_key_id), ("server fingerprint", fingerprint)):
         line = found.get(kind)
         if line is None:
             continue
         if any(char in WHITESPACE for char in line):
             raise invalid(f"the {kind} line must hold nothing else")
-        if not HASH_B64URL.fullmatch(line[len(prefix):]):
-            raise invalid(f"{what} must be 64 base64url characters encoding 48 bytes")
+        if kind == "public key ID":
+            checked_payload(line, PUBLIC_KEY_ID_PREFIX, ID_B64URL, 48, "Public key ID", invalid)
+        elif not HASH_B64URL.fullmatch(line[len(FINGERPRINT_PREFIX):]):
+            raise invalid("Key fingerprint must be 64 base64url characters encoding 48 bytes")
         if line != expected:
             raise invalid(
                 f"{kind} line {line} does not match the private key, whose {kind} is "

@@ -7,7 +7,7 @@ for generating keys.
 This repository is the canonical home for:
 
 - the app-independent `mldsa87-sec:` private-key and `mldsa87-pub:` public-key
-  tokens, `mldsa87-sha384:` public key IDs and `SHA384:` server
+  tokens, `mldsa87-id:` public key IDs and `SHA384:` server
   fingerprints;
 - generated private-key files and SSH-like authorized-clients files;
 - key generation, parsing, derivation, raw signing, and verification;
@@ -23,11 +23,11 @@ the library only signs or verifies the bytes supplied by that consumer.
 [docs/key-format.md](docs/key-format.md) is the normative specification;
 consumers must not reimplement the format. Keys are ML-DSA-87 (FIPS 204), the
 CNSA 2.0 signature algorithm; there is no other algorithm. Both tokens are
-unpadded URL-safe base64: the private token is the 32-byte FIPS 204 seed, the
-public token the 2592-byte public key:
+unpadded URL-safe base64: the private token is the 32-byte FIPS 204 seed and
+a checksum, the public token the 2592-byte public key:
 
 ```text
-mldsa87-sec:<private seed>
+mldsa87-sec:<private seed and checksum>
 mldsa87-pub:<public key>
 ```
 
@@ -37,9 +37,14 @@ key instead, with a prefix for each role so that one is refused where the
 other belongs:
 
 ```text
-mldsa87-sha384:<hash>    a public key ID: a server lists its clients
-SHA384:<hash>            a server fingerprint: a client pins its server
+mldsa87-id:<hash and checksum>    a public key ID: a server lists its clients
+SHA384:<hash>                     a server fingerprint: a client pins its server
 ```
+
+The private token and the public key ID, the two values copied into a
+configuration by hand, each end in a 4-byte checksum: a mistyped one is
+refused where it is read, with an error that says so. The server fingerprint
+has none, as an OpenSSH fingerprint has none.
 
 A key has no role of its own, so a generated private-key file holds both,
 each on a line of its own so any value can be copied by selecting its line:
@@ -51,23 +56,23 @@ each on a line of its own so any value can be copied by selecting its line:
 # Public key ID: to authorize this key, add this line to a server's
 # authorized-clients file, optionally followed by a space and a comment
 # naming the client (such as "alice laptop").
-mldsa87-sha384:<hash>
+mldsa87-id:<hash and checksum>
 #
 # Server fingerprint: if this is a server's key, its clients pin this line.
 SHA384:<hash>
 #
 # Private key, keep secret:
-mldsa87-sec:<private seed>
+mldsa87-sec:<private seed and checksum>
 ```
 
-An authorized-clients document contains one `mldsa87-sha384:` public key ID
+An authorized-clients document contains one `mldsa87-id:` public key ID
 per line, optionally followed by a comment naming the client. Blank lines and `#` comments
 are ignored:
 
 ```text
-mldsa87-sha384:<hash> alice laptop
-mldsa87-sha384:<hash> build server
-mldsa87-sha384:<hash>
+mldsa87-id:<hash and checksum> alice laptop
+mldsa87-id:<hash and checksum> build server
+mldsa87-id:<hash and checksum>
 ```
 
 A peer presents its full public key; an application accepts it when the key
@@ -114,12 +119,12 @@ Install a specific release:
 
 ```bash
 # Linux/macOS
-curl -sSL https://flexaccessdev.github.io/flexaccess-keys/install.sh | bash -s v0.1.0
+curl -sSL https://flexaccessdev.github.io/flexaccess-keys/install.sh | bash -s v0.2.0
 ```
 
 ```powershell
 # Windows
-& ([scriptblock]::Create((irm https://flexaccessdev.github.io/flexaccess-keys/install.ps1))) v0.1.0
+& ([scriptblock]::Create((irm https://flexaccessdev.github.io/flexaccess-keys/install.ps1))) v0.2.0
 ```
 
 By default the installer pulls the latest stable release. Use `--prerelease`
@@ -208,7 +213,7 @@ flexaccess-keys generate-auth-key --output client.key &&
 
 # Print a key's public key ID
 flexaccess-keys show-auth-key --private-key-file client.key
-# mldsa87-sha384:...
+# mldsa87-id:...
 
 # The server fingerprint a client pins to authenticate a server holding this key
 flexaccess-keys show-auth-key --private-key-file server.key --fingerprint
@@ -216,7 +221,7 @@ flexaccess-keys show-auth-key --private-key-file server.key --fingerprint
 
 # Structured generation for automation
 flexaccess-keys generate-auth-key --json
-# {"fingerprint":"SHA384:...","private_key":"mldsa87-sec:...","public_key_id":"mldsa87-sha384:..."}
+# {"fingerprint":"SHA384:...","private_key":"mldsa87-sec:...","public_key_id":"mldsa87-id:..."}
 ```
 
 Like `age-keygen`, `generate-auth-key` writes a self-describing private-key file
@@ -228,7 +233,7 @@ writes nothing to stderr. `--json` writes the public key ID, server
 fingerprint and private-key token to stdout as one JSON object without creating
 a file.
 
-`show-auth-key` derives the key's `mldsa87-sha384:` public key ID from the
+`show-auth-key` derives the key's `mldsa87-id:` public key ID from the
 private key and writes it to stdout (`.public_key_id` with `--json`): the
 key's owner hands it to a server's operator, who adds it to the server's
 authorized-clients file.
@@ -243,7 +248,7 @@ release tag:
 
 ```toml
 [dependencies]
-flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", tag = "v0.1.0", default-features = false }
+flexaccess-keys = { git = "https://github.com/flexaccessdev/flexaccess-keys", tag = "v0.2.0", default-features = false }
 ```
 
 ### Features
@@ -269,9 +274,9 @@ The primary API consists of:
   application-defined message;
 - `PublicKey`: parse, serialize, derive its ID and fingerprint, and verify a
   signature;
-- `PublicKeyId`: a public key's SHA-384 as a `mldsa87-sha384:` public key ID,
-  which a server lists; parse and display it, and check whether it names a
-  given public key;
+- `PublicKeyId`: a public key's SHA-384 as a checksummed `mldsa87-id:` public
+  key ID, which a server lists; parse and display it, and check whether it
+  names a given public key;
 - `Fingerprint`: the same SHA-384 as a `SHA384:` server fingerprint, which
   clients pin; parse and display it, and check whether it names a given
   public key;
