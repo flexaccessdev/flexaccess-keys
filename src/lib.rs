@@ -1,10 +1,10 @@
 //! Shared ML-DSA-87 authentication keys for FlexAccess applications.
 //!
 //! This crate owns the app-independent `mldsa87-sec:` / `mldsa87-pub:` key
-//! format, `mldsa87-id:` public key IDs and `SHA384:` fingerprints,
-//! client and server key-file rendering, authorized-clients parsing, and raw
-//! signing and verification. Applications remain responsible for their own
-//! domain-separated authentication transcripts and wire protocols.
+//! format, `mldsa87-id:` public key IDs and `SHA384:` fingerprints, key-file
+//! and authorized-clients parsing, and raw signing and verification.
+//! Applications remain responsible for their own domain-separated
+//! authentication transcripts and wire protocols.
 //!
 //! The two values a person copies into a configuration by hand, the private
 //! token and the public key ID, each end in a [`CHECKSUM_LENGTH`]-byte
@@ -18,14 +18,12 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::digest::{Context, SHA384, digest};
 use aws_lc_rs::signature::{KeyPair, ML_DSA_87, ML_DSA_87_SIGNING, ParsedPublicKey, PqdsaKeyPair};
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
 use zeroize::Zeroizing;
 
@@ -50,88 +48,246 @@ pub const PUBLIC_KEY_ID_PREFIX: &str = "mldsa87-id:";
 pub type Seed = [u8; SEED_LENGTH];
 pub type PublicKeyBytes = [u8; PUBLIC_KEY_LENGTH];
 
+/// Why the library refused an input, or failed.
+///
+/// Every failure a caller may need to tell from another is a variant here or
+/// a kind inside one, so that telling two apart never takes a new release of
+/// this crate: a token that was refused ([`Error::Token`], whose
+/// [`TokenError::kind`] says how), a key file ([`Error::KeyFile`], whose
+/// [`KeyFileError::kind`] says how), an entry of an authorized-clients
+/// document ([`Error::AuthorizedClient`]), a file that could not be read
+/// ([`Error::ReadFile`]), and a fault of the system or of AWS-LC that says
+/// nothing about the key ([`Error::Fault`]).
+///
+/// `Display` gives the whole message, the cause included. The parts are in
+/// the variants and not behind [`source`](std::error::Error::source), which
+/// is always `None`, so a caller that prints an error's chain prints nothing
+/// twice. No message echoes a private token or any character of one.
+///
+/// This enum and the others that say why something was refused are
+/// `#[non_exhaustive]`: a later release may add to them, and a `match` on
+/// one needs a `_` arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
-    Invalid(String),
+    /// A token was refused: a private key, a public key, a public key ID or
+    /// a server fingerprint.
+    Token(TokenError),
 
+    /// A private key given as a bare token or as a key file was refused.
+    KeyFile(KeyFileError),
+
+    /// The entry on line `line`, counted from 1, of the authorized-clients
+    /// document `origin` was refused. `error` is why: an [`Error::Token`]
+    /// for its public key ID, or [`Error::CommentLineBreak`].
+    #[non_exhaustive]
+    AuthorizedClient {
+        origin: String,
+        line: usize,
+        error: Box<Error>,
+    },
+
+    /// An authorized client's comment holds a line break.
+    CommentLineBreak,
+
+    /// The file at `path` could not be read; `error` is why.
+    #[non_exhaustive]
     ReadFile {
-        kind: &'static str,
+        kind: FileKind,
         path: PathBuf,
-        source: std::io::Error,
+        error: std::io::Error,
     },
 
-    WriteFile {
-        path: PathBuf,
-        source: std::io::Error,
+    /// The system's random number generator or AWS-LC failed in `operation`,
+    /// with `message` its own account of why. It says nothing about the key.
+    #[non_exhaustive]
+    Fault {
+        operation: Operation,
+        message: String,
     },
-
-    FileExists(PathBuf),
 }
 
-pub type Result<T> = std::result::Result<T, Error>;
+/// `Result` with this crate's [`Error`], unless another error is named.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid(message) => formatter.write_str(message),
-            Self::ReadFile { kind, path, source } => {
+            Self::Token(error) => error.fmt(formatter),
+            Self::KeyFile(error) => error.fmt(formatter),
+            Self::AuthorizedClient {
+                origin,
+                line,
+                error,
+            } => write!(
+                formatter,
+                "Invalid authorized client at {origin}:{line}: {error}"
+            ),
+            Self::CommentLineBreak => {
+                formatter.write_str("Authorized-client comment must not contain line breaks")
+            }
+            Self::ReadFile { kind, path, error } => {
                 write!(
                     formatter,
-                    "Failed to read {kind} file {}: {source}",
+                    "Failed to read {kind} file {}: {error}",
                     path.display()
                 )
             }
-            Self::WriteFile { path, source } => write!(
-                formatter,
-                "Failed to write private key file {}: {source}",
-                path.display()
-            ),
-            Self::FileExists(path) => write!(
-                formatter,
-                "File already exists: {}. Use --force to overwrite.",
-                path.display()
-            ),
+            Self::Fault { operation, message } => match operation {
+                Operation::GenerateSeed => write!(
+                    formatter,
+                    "Failed to generate an ML-DSA-87 private key: {message}"
+                ),
+                Operation::ExpandSeed => {
+                    write!(formatter, "Failed to expand an ML-DSA-87 seed: {message}")
+                }
+                Operation::Sign => write!(formatter, "ML-DSA-87 signing failed: {message}"),
+            },
         }
     }
 }
 
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl std::error::Error for Error {}
+
+impl Error {
+    /// The token that was refused, wherever it was read: on its own
+    /// ([`Error::Token`]), on a line of a key file ([`Error::KeyFile`]) or in
+    /// an authorized-clients entry ([`Error::AuthorizedClient`]). `None` for
+    /// an error that refused no token.
+    ///
+    /// A caller that tells a mistyped key from text that is no key asks this,
+    /// and gets the same answer whichever function read the key:
+    ///
+    /// ```
+    /// use flexaccess_keys::{TokenErrorKind, parse_private_key};
+    ///
+    /// let error = parse_private_key("mldsa87-sec:AAAA", "example").unwrap_err();
+    /// let kind = error.token_error().map(|refused| refused.kind());
+    /// assert_eq!(kind, Some(TokenErrorKind::Length));
+    /// ```
+    pub fn token_error(&self) -> Option<&TokenError> {
         match self {
-            Self::ReadFile { source, .. } | Self::WriteFile { source, .. } => Some(source),
-            Self::Invalid(_) | Self::FileExists(_) => None,
+            Self::Token(error) => Some(error),
+            Self::KeyFile(error) => error.cause()?.token_error(),
+            Self::AuthorizedClient { error, .. } => error.token_error(),
+            Self::CommentLineBreak | Self::ReadFile { .. } | Self::Fault { .. } => None,
         }
     }
 }
 
-/// Why a checksummed token, a private token or a public key ID, was not
-/// read: [`kind`](Self::kind) tells one that was mistyped from text that is
-/// not such a token at all. Its message never echoes the token or any
-/// character of it: it may be a private key.
+/// The file an [`Error::ReadFile`] could not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FileKind {
+    PrivateKey,
+    AuthorizedClients,
+}
+
+impl fmt::Display for FileKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::PrivateKey => "private key",
+            Self::AuthorizedClients => "authorized clients",
+        })
+    }
+}
+
+/// What an [`Error::Fault`] failed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Operation {
+    /// Drawing a new key's seed from the system's random number generator.
+    GenerateSeed,
+    /// Expanding a seed into its key pair, in AWS-LC.
+    ExpandSeed,
+    /// Signing, in AWS-LC.
+    Sign,
+}
+
+/// The tokens of the key format: what a [`TokenError`] refused, and the
+/// lines of a key file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Token {
+    /// `mldsa87-sec:`
+    PrivateKey,
+    /// `mldsa87-pub:`, or the public key's raw bytes.
+    PublicKey,
+    /// `mldsa87-id:`
+    PublicKeyId,
+    /// `SHA384:`
+    Fingerprint,
+}
+
+impl Token {
+    /// The token's name at the start of a message.
+    fn title(self) -> &'static str {
+        match self {
+            Self::PrivateKey => "Private key",
+            Self::PublicKey => "Public key",
+            Self::PublicKeyId => "Public key ID",
+            Self::Fingerprint => "Key fingerprint",
+        }
+    }
+}
+
+impl fmt::Display for Token {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::PrivateKey => "private key",
+            Self::PublicKey => "public key",
+            Self::PublicKeyId => "public key ID",
+            Self::Fingerprint => "server fingerprint",
+        })
+    }
+}
+
+/// Why a token was not read: [`token`](Self::token) says which was being
+/// read, and [`kind`](Self::kind) how it was refused, which tells one that
+/// was mistyped from text that is no such token at all. Its message never
+/// echoes a private token or any character of one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenError {
+    token: Token,
     kind: TokenErrorKind,
     message: String,
 }
 
-/// The two ways a checksummed token is refused.
+/// The ways a token is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum TokenErrorKind {
-    /// Not a token of this kind: another prefix, characters that are not
-    /// base64url, or another length.
-    Malformed,
-    /// A token of this kind whose checksum does not match: it was mistyped.
+    /// The key's other name: a public key ID where a server fingerprint is
+    /// read, or a server fingerprint where a public key ID is read.
+    OtherToken,
+    /// It does not start with the token's prefix.
+    Prefix,
+    /// What follows the prefix is not unpadded base64url. A token cut short
+    /// is this or [`Length`](Self::Length), as its last character falls.
+    Encoding,
+    /// It decodes to another length than the token's.
+    Length,
+    /// A private token or a public key ID of the right length, in base64url
+    /// characters, that is not one its checksum allows: it was mistyped.
     Mistyped,
+    /// Bytes of a public key's length that are no ML-DSA-87 public key.
+    InvalidKey,
 }
 
 impl TokenError {
+    /// The token that was being read.
+    pub fn token(&self) -> Token {
+        self.token
+    }
+
     pub fn kind(&self) -> TokenErrorKind {
         self.kind
     }
 
-    fn malformed(message: String) -> Self {
+    fn new(token: Token, kind: TokenErrorKind, message: String) -> Self {
         Self {
-            kind: TokenErrorKind::Malformed,
+            token,
+            kind,
             message,
         }
     }
@@ -147,9 +303,85 @@ impl std::error::Error for TokenError {}
 
 impl From<TokenError> for Error {
     fn from(error: TokenError) -> Self {
-        Self::Invalid(error.message)
+        Self::Token(error)
     }
 }
+
+/// Why a private key given as a bare token or as a key file was refused:
+/// [`kind`](Self::kind) says how, [`line`](Self::line) which of its lines,
+/// and [`cause`](Self::cause) why that line was not read.
+#[derive(Debug)]
+pub struct KeyFileError {
+    origin: String,
+    kind: KeyFileErrorKind,
+    line: Option<Token>,
+    message: String,
+    cause: Option<Box<Error>>,
+}
+
+/// The ways a key file is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum KeyFileErrorKind {
+    /// A line is none of a private key, a public key ID or a server
+    /// fingerprint.
+    UnknownLine,
+    /// It holds more than one line of the kind [`KeyFileError::line`] names.
+    RepeatedLine,
+    /// It holds no private key line.
+    NoPrivateKey,
+    /// The line [`KeyFileError::line`] names was not read, and
+    /// [`KeyFileError::cause`] is why: an [`Error::Token`] for a line that
+    /// is not its token, or an [`Error::Fault`].
+    InvalidLine,
+    /// The line [`KeyFileError::line`] names holds something besides its
+    /// token.
+    LineNotBare,
+    /// The public key ID or server fingerprint line names another key than
+    /// the private key's.
+    Mismatch,
+}
+
+impl KeyFileError {
+    pub fn kind(&self) -> KeyFileErrorKind {
+        self.kind
+    }
+
+    /// What the key was read from, as the caller named it: a path, or a
+    /// configuration key.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// The line that was refused; `None` when no one line was
+    /// ([`KeyFileErrorKind::UnknownLine`], [`KeyFileErrorKind::NoPrivateKey`]).
+    pub fn line(&self) -> Option<Token> {
+        self.line
+    }
+
+    /// Why the line was not read, for [`KeyFileErrorKind::InvalidLine`].
+    pub fn cause(&self) -> Option<&Error> {
+        self.cause.as_deref()
+    }
+}
+
+impl fmt::Display for KeyFileError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let origin = &self.origin;
+        match self.kind {
+            KeyFileErrorKind::NoPrivateKey => {
+                write!(formatter, "No authentication private key found in {origin}")
+            }
+            _ => write!(
+                formatter,
+                "Invalid authentication private key in {origin}: {}",
+                self.message
+            ),
+        }
+    }
+}
+
+impl std::error::Error for KeyFileError {}
 
 /// The checksum of `payload` in a token that starts with `prefix`.
 fn checksum(prefix: &str, payload: &[u8]) -> [u8; CHECKSUM_LENGTH] {
@@ -172,36 +404,74 @@ fn encode_checked(prefix: &str, payload: &[u8]) -> String {
     token
 }
 
-/// Read the `N` bytes a checksummed token protects. `what` names the token
-/// in errors, which never echo it or any character of it: it may be a
-/// private key.
+/// Unpadded base64url that also reads a last character whose low bits, which
+/// no byte uses, are set. Only [`decode_checked`] uses it, to tell a token
+/// with that one character mistyped from text that is not base64url.
+const BASE64_ANY_LAST_CHARACTER: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::URL_SAFE,
+    GeneralPurposeConfig::new()
+        .with_encode_padding(false)
+        .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+        .with_decode_allow_trailing_bits(true),
+);
+
+/// Read the `N` bytes that `text` protects with a checksum, as the token
+/// `token` after `prefix`. No error echoes `text` or any character of it: it
+/// may be a private key.
 fn decode_checked<const N: usize>(
-    token: &str,
+    text: &str,
     prefix: &str,
-    what: &str,
-) -> std::result::Result<Zeroizing<[u8; N]>, TokenError> {
-    let encoded = token
-        .strip_prefix(prefix)
-        .ok_or_else(|| TokenError::malformed(format!("{what} must start with '{prefix}'")))?;
-    let bytes = Zeroizing::new(
-        BASE64
-            .decode(encoded)
-            .map_err(|_| TokenError::malformed(format!("{what} is not valid base64url")))?,
-    );
+    token: Token,
+) -> Result<Zeroizing<[u8; N]>, TokenError> {
+    let what = token.title();
+    let refused = |kind, message| TokenError::new(token, kind, message);
+    let mistyped = || {
+        refused(
+            TokenErrorKind::Mistyped,
+            format!("{what} checksum does not match: check it for a mistyped character"),
+        )
+    };
+    let encoded = text.strip_prefix(prefix).ok_or_else(|| {
+        refused(
+            TokenErrorKind::Prefix,
+            format!("{what} must start with '{prefix}'"),
+        )
+    })?;
+    let bytes = match BASE64.decode(encoded) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(_) => {
+            // A token's last character may encode fewer than six bits of
+            // its bytes, and one mistyped there sets bits that no byte uses,
+            // which is not valid base64url. It is still the token with one
+            // character mistyped, and no token's checksum allows it.
+            let whole = BASE64_ANY_LAST_CHARACTER
+                .decode(encoded)
+                .map(Zeroizing::new)
+                .is_ok_and(|bytes| bytes.len() == N + CHECKSUM_LENGTH);
+            return Err(if whole {
+                mistyped()
+            } else {
+                refused(
+                    TokenErrorKind::Encoding,
+                    format!("{what} is not valid base64url"),
+                )
+            });
+        }
+    };
     if bytes.len() != N + CHECKSUM_LENGTH {
-        return Err(TokenError::malformed(format!(
-            "{what} must decode to {} bytes ({N} bytes and a {CHECKSUM_LENGTH}-byte checksum), \
-             got {}",
-            N + CHECKSUM_LENGTH,
-            bytes.len()
-        )));
+        return Err(refused(
+            TokenErrorKind::Length,
+            format!(
+                "{what} must decode to {} bytes ({N} bytes and a {CHECKSUM_LENGTH}-byte \
+                 checksum), got {}",
+                N + CHECKSUM_LENGTH,
+                bytes.len()
+            ),
+        ));
     }
     let (payload, check) = bytes.split_at(N);
     if check != checksum(prefix, payload) {
-        return Err(TokenError {
-            kind: TokenErrorKind::Mistyped,
-            message: format!("{what} checksum does not match: check it for a mistyped character"),
-        });
+        return Err(mistyped());
     }
     let mut decoded = Zeroizing::new([0; N]);
     decoded.copy_from_slice(payload);
@@ -213,15 +483,24 @@ fn decode_checked<const N: usize>(
 pub struct PublicKey(Box<PublicKeyBytes>);
 
 impl PublicKey {
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, TokenError> {
         let bytes: PublicKeyBytes = bytes.try_into().map_err(|_| {
-            Error::Invalid(format!(
-                "ML-DSA-87 public key must be {PUBLIC_KEY_LENGTH} bytes, got {}",
-                bytes.len()
-            ))
+            TokenError::new(
+                Token::PublicKey,
+                TokenErrorKind::Length,
+                format!(
+                    "ML-DSA-87 public key must be {PUBLIC_KEY_LENGTH} bytes, got {}",
+                    bytes.len()
+                ),
+            )
         })?;
-        ParsedPublicKey::new(&ML_DSA_87, bytes)
-            .map_err(|error| Error::Invalid(format!("Invalid ML-DSA-87 public key: {error}")))?;
+        ParsedPublicKey::new(&ML_DSA_87, bytes).map_err(|error| {
+            TokenError::new(
+                Token::PublicKey,
+                TokenErrorKind::InvalidKey,
+                format!("Invalid ML-DSA-87 public key: {error}"),
+            )
+        })?;
         Ok(Self(Box::new(bytes)))
     }
 
@@ -261,14 +540,21 @@ impl PublicKey {
 }
 
 impl FromStr for PublicKey {
-    type Err = Error;
+    type Err = TokenError;
 
-    fn from_str(token: &str) -> Result<Self> {
+    fn from_str(token: &str) -> Result<Self, TokenError> {
+        let refused = |kind, message| TokenError::new(Token::PublicKey, kind, message);
         let encoded = token.strip_prefix(PUBLIC_KEY_PREFIX).ok_or_else(|| {
-            Error::Invalid(format!("Public key must start with '{PUBLIC_KEY_PREFIX}'"))
+            refused(
+                TokenErrorKind::Prefix,
+                format!("Public key must start with '{PUBLIC_KEY_PREFIX}'"),
+            )
         })?;
         let bytes = BASE64.decode(encoded).map_err(|error| {
-            Error::Invalid(format!("Public key is not valid base64url: {error}"))
+            refused(
+                TokenErrorKind::Encoding,
+                format!("Public key is not valid base64url: {error}"),
+            )
         })?;
         Self::from_bytes(&bytes)
     }
@@ -310,29 +596,40 @@ impl Fingerprint {
 /// Parse a server fingerprint, `SHA384:` and the hash. A public key ID
 /// naming the same key is refused: it is for a server to list.
 impl FromStr for Fingerprint {
-    type Err = Error;
+    type Err = TokenError;
 
-    fn from_str(text: &str) -> Result<Self> {
+    fn from_str(text: &str) -> Result<Self, TokenError> {
+        let refused = |kind, message| TokenError::new(Token::Fingerprint, kind, message);
         if text.starts_with(PUBLIC_KEY_ID_PREFIX) {
-            return Err(Error::Invalid(format!(
-                "'{PUBLIC_KEY_ID_PREFIX}' starts a public key ID, which a server lists \
-                 among its authorized clients; a server fingerprint starts with \
-                 '{FINGERPRINT_PREFIX}'"
-            )));
+            return Err(refused(
+                TokenErrorKind::OtherToken,
+                format!(
+                    "'{PUBLIC_KEY_ID_PREFIX}' starts a public key ID, which a server lists \
+                     among its authorized clients; a server fingerprint starts with \
+                     '{FINGERPRINT_PREFIX}'"
+                ),
+            ));
         }
         let encoded = text.strip_prefix(FINGERPRINT_PREFIX).ok_or_else(|| {
-            Error::Invalid(format!(
-                "Key fingerprint must start with '{FINGERPRINT_PREFIX}'"
-            ))
+            refused(
+                TokenErrorKind::Prefix,
+                format!("Key fingerprint must start with '{FINGERPRINT_PREFIX}'"),
+            )
         })?;
         let bytes = BASE64.decode(encoded).map_err(|error| {
-            Error::Invalid(format!("Key fingerprint is not valid base64url: {error}"))
+            refused(
+                TokenErrorKind::Encoding,
+                format!("Key fingerprint is not valid base64url: {error}"),
+            )
         })?;
         let hash = bytes.try_into().map_err(|bytes: Vec<u8>| {
-            Error::Invalid(format!(
-                "Key fingerprint must decode to {FINGERPRINT_LENGTH} bytes, got {}",
-                bytes.len()
-            ))
+            refused(
+                TokenErrorKind::Length,
+                format!(
+                    "Key fingerprint must decode to {FINGERPRINT_LENGTH} bytes, got {}",
+                    bytes.len()
+                ),
+            )
         })?;
         Ok(Self(hash))
     }
@@ -383,16 +680,20 @@ impl From<Fingerprint> for PublicKeyId {
 /// server fingerprint naming the same key is refused: it is for clients to
 /// pin.
 impl FromStr for PublicKeyId {
-    type Err = Error;
+    type Err = TokenError;
 
-    fn from_str(text: &str) -> Result<Self> {
+    fn from_str(text: &str) -> Result<Self, TokenError> {
         if text.starts_with(FINGERPRINT_PREFIX) {
-            return Err(Error::Invalid(format!(
-                "'{FINGERPRINT_PREFIX}' starts a server fingerprint, which clients pin; a \
-                 public key ID starts with '{PUBLIC_KEY_ID_PREFIX}'"
-            )));
+            return Err(TokenError::new(
+                Token::PublicKeyId,
+                TokenErrorKind::OtherToken,
+                format!(
+                    "'{FINGERPRINT_PREFIX}' starts a server fingerprint, which clients pin; a \
+                     public key ID starts with '{PUBLIC_KEY_ID_PREFIX}'"
+                ),
+            ));
         }
-        let hash = decode_checked(text, PUBLIC_KEY_ID_PREFIX, "Public key ID")?;
+        let hash = decode_checked(text, PUBLIC_KEY_ID_PREFIX, Token::PublicKeyId)?;
         Ok(Self(Fingerprint(*hash)))
     }
 }
@@ -421,10 +722,9 @@ pub struct PrivateKey {
 impl PrivateKey {
     pub fn generate() -> Result<Self> {
         let mut seed = Zeroizing::new([0; SEED_LENGTH]);
-        getrandom::fill(seed.as_mut()).map_err(|error| {
-            Error::Invalid(format!(
-                "Failed to generate an ML-DSA-87 private key: {error}"
-            ))
+        getrandom::fill(seed.as_mut()).map_err(|error| Error::Fault {
+            operation: Operation::GenerateSeed,
+            message: error.to_string(),
         })?;
         Self::from_seed(&seed)
     }
@@ -432,9 +732,11 @@ impl PrivateKey {
     /// Expand a FIPS 204 key-generation seed. Every 32-byte seed is a valid
     /// key; this fails only if AWS-LC itself does.
     pub fn from_seed(seed: &Seed) -> Result<Self> {
-        let key_pair = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, seed).map_err(|error| {
-            Error::Invalid(format!("Failed to expand an ML-DSA-87 seed: {error}"))
-        })?;
+        let key_pair =
+            PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, seed).map_err(|error| Error::Fault {
+                operation: Operation::ExpandSeed,
+                message: error.to_string(),
+            })?;
         Ok(Self {
             seed: Zeroizing::new(*seed),
             key_pair,
@@ -467,8 +769,8 @@ impl PrivateKey {
     /// fails to expand its seed ([`from_seed`](Self::from_seed)). That lets
     /// a caller holding a stored key tell a key that is not one from a
     /// fault that says nothing about the key.
-    pub fn check_token(token: &str) -> std::result::Result<(), TokenError> {
-        decode_checked::<SEED_LENGTH>(token, PRIVATE_KEY_PREFIX, "Private key").map(|_| ())
+    pub fn check_token(token: &str) -> Result<(), TokenError> {
+        decode_checked::<SEED_LENGTH>(token, PRIVATE_KEY_PREFIX, Token::PrivateKey).map(|_| ())
     }
 
     /// Sign an application-defined domain-separated message. The signature
@@ -478,50 +780,11 @@ impl PrivateKey {
         let mut signature = vec![0; SIGNATURE_LENGTH];
         self.key_pair
             .sign(message, &mut signature)
-            .map_err(|error| Error::Invalid(format!("ML-DSA-87 signing failed: {error}")))?;
+            .map_err(|error| Error::Fault {
+                operation: Operation::Sign,
+                message: error.to_string(),
+            })?;
         Ok(signature)
-    }
-
-    /// Render a client's key file: the key's public key ID, which a server
-    /// lists among its authorized clients, and its private token, each on a
-    /// line of its own, with `#` lines explaining them. It holds no server
-    /// fingerprint, which a client's key has no use for.
-    pub fn to_client_key_file(&self, created: SystemTime) -> String {
-        format!(
-            "# ML-DSA-87 client authentication key\n\
-             # Created: {}\n\
-             #\n\
-             # Public key ID: to authorize this client, add this line to a server's\n\
-             # authorized-clients file, optionally followed by a space and a comment\n\
-             # naming the client (such as \"alice laptop\").\n\
-             {}\n\
-             #\n\
-             # Private key, keep secret:\n\
-             {}\n",
-            rfc3339_utc(created),
-            self.public_key().id(),
-            self.to_token()
-        )
-    }
-
-    /// Render a server's key file: the key's server fingerprint, which the
-    /// server's clients pin, and its private token, each on a line of its
-    /// own, with `#` lines explaining them. It holds no public key ID, which
-    /// a server's key has no use for.
-    pub fn to_server_key_file(&self, created: SystemTime) -> String {
-        format!(
-            "# ML-DSA-87 server authentication key\n\
-             # Created: {}\n\
-             #\n\
-             # Server fingerprint: this server's clients pin this line.\n\
-             {}\n\
-             #\n\
-             # Private key, keep secret:\n\
-             {}\n",
-            rfc3339_utc(created),
-            self.public_key().fingerprint(),
-            self.to_token()
-        )
     }
 }
 
@@ -529,7 +792,7 @@ impl FromStr for PrivateKey {
     type Err = Error;
 
     fn from_str(token: &str) -> Result<Self> {
-        let seed: Zeroizing<Seed> = decode_checked(token, PRIVATE_KEY_PREFIX, "Private key")?;
+        let seed: Zeroizing<Seed> = decode_checked(token, PRIVATE_KEY_PREFIX, Token::PrivateKey)?;
         Self::from_seed(&seed)
     }
 }
@@ -634,10 +897,14 @@ impl fmt::Debug for AuthorizedClients {
 /// line, each of which must name that private key's public key and nothing
 /// else.
 pub fn parse_private_key(content: &str, origin: &str) -> Result<PrivateKey> {
-    let invalid = |message: String| {
-        Error::Invalid(format!(
-            "Invalid authentication private key in {origin}: {message}"
-        ))
+    let refused = |kind, line, message: String, cause: Option<Error>| {
+        Error::KeyFile(KeyFileError {
+            origin: origin.to_string(),
+            kind,
+            line,
+            message,
+            cause: cause.map(Box::new),
+        })
     };
     let mut private_key_line = None;
     let mut public_key_id_line = None;
@@ -648,56 +915,94 @@ pub fn parse_private_key(content: &str, origin: &str) -> Result<PrivateKey> {
             continue;
         }
         // Never echo an unrecognized line: it may be a mangled secret.
-        let (slot, kind) = if line.starts_with(PRIVATE_KEY_PREFIX) {
-            (&mut private_key_line, "private key")
+        let (slot, token) = if line.starts_with(PRIVATE_KEY_PREFIX) {
+            (&mut private_key_line, Token::PrivateKey)
         } else if line.starts_with(PUBLIC_KEY_ID_PREFIX) {
-            (&mut public_key_id_line, "public key ID")
+            (&mut public_key_id_line, Token::PublicKeyId)
         } else if line.starts_with(FINGERPRINT_PREFIX) {
-            (&mut fingerprint_line, "server fingerprint")
+            (&mut fingerprint_line, Token::Fingerprint)
         } else {
-            return Err(invalid(format!(
-                "a line is none of a '{PRIVATE_KEY_PREFIX}' private key, a \
-                 '{PUBLIC_KEY_ID_PREFIX}' public key ID or a \
-                 '{FINGERPRINT_PREFIX}' fingerprint"
-            )));
+            return Err(refused(
+                KeyFileErrorKind::UnknownLine,
+                None,
+                format!(
+                    "a line is none of a '{PRIVATE_KEY_PREFIX}' private key, a \
+                     '{PUBLIC_KEY_ID_PREFIX}' public key ID or a \
+                     '{FINGERPRINT_PREFIX}' fingerprint"
+                ),
+                None,
+            ));
         };
         if slot.replace(line).is_some() {
-            return Err(invalid(format!("multiple {kind} lines")));
+            return Err(refused(
+                KeyFileErrorKind::RepeatedLine,
+                Some(token),
+                format!("multiple {token} lines"),
+                None,
+            ));
         }
     }
-    let private_key_line = private_key_line.ok_or_else(|| {
-        Error::Invalid(format!("No authentication private key found in {origin}"))
+    let private_key_line = private_key_line
+        .ok_or_else(|| refused(KeyFileErrorKind::NoPrivateKey, None, String::new(), None))?;
+    // Each line holds its token and nothing else.
+    let bare = |line: &str, token: Token| {
+        if line.contains(char::is_whitespace) {
+            return Err(refused(
+                KeyFileErrorKind::LineNotBare,
+                Some(token),
+                format!("the {token} line must hold nothing else"),
+                None,
+            ));
+        }
+        Ok(())
+    };
+    bare(private_key_line, Token::PrivateKey)?;
+    let private_key = PrivateKey::from_str(private_key_line).map_err(|error| {
+        refused(
+            KeyFileErrorKind::InvalidLine,
+            Some(Token::PrivateKey),
+            error.to_string(),
+            Some(error),
+        )
     })?;
-    let private_key =
-        PrivateKey::from_str(private_key_line).map_err(|error| invalid(error.to_string()))?;
     let derived = private_key.public_key().fingerprint();
-    // Each hash line must be bare and name the derived key.
+    // Each hash line must name the derived key.
     let check = |line: Option<&str>,
-                 kind: &str,
-                 parse: fn(&str) -> Result<Fingerprint>,
+                 token: Token,
+                 parse: fn(&str) -> Result<Fingerprint, TokenError>,
                  expected: String| {
         let Some(line) = line else { return Ok(()) };
-        if line.contains(char::is_whitespace) {
-            return Err(invalid(format!("the {kind} line must hold nothing else")));
-        }
-        let parsed = parse(line).map_err(|error| invalid(error.to_string()))?;
+        bare(line, token)?;
+        let parsed = parse(line).map_err(|error| {
+            refused(
+                KeyFileErrorKind::InvalidLine,
+                Some(token),
+                error.to_string(),
+                Some(error.into()),
+            )
+        })?;
         if parsed != derived {
-            return Err(invalid(format!(
-                "{kind} line {line} does not match the private key, whose {kind} is \
-                 {expected}"
-            )));
+            return Err(refused(
+                KeyFileErrorKind::Mismatch,
+                Some(token),
+                format!(
+                    "{token} line {line} does not match the private key, whose {token} is \
+                     {expected}"
+                ),
+                None,
+            ));
         }
         Ok(())
     };
     check(
         public_key_id_line,
-        "public key ID",
+        Token::PublicKeyId,
         |line| PublicKeyId::from_str(line).map(|id| id.fingerprint()),
         PublicKeyId::from(derived).to_string(),
     )?;
     check(
         fingerprint_line,
-        "server fingerprint",
+        Token::Fingerprint,
         Fingerprint::from_str,
         derived.to_string(),
     )?;
@@ -705,10 +1010,10 @@ pub fn parse_private_key(content: &str, origin: &str) -> Result<PrivateKey> {
 }
 
 pub fn load_private_key(path: &Path) -> Result<PrivateKey> {
-    let content = std::fs::read_to_string(path).map_err(|source| Error::ReadFile {
-        kind: "private key",
+    let content = std::fs::read_to_string(path).map_err(|error| Error::ReadFile {
+        kind: FileKind::PrivateKey,
         path: path.to_path_buf(),
-        source,
+        error,
     })?;
     parse_private_key(&content, &path.display().to_string())
 }
@@ -725,15 +1030,15 @@ pub fn parse_authorized_clients(content: &str, origin: &str) -> Result<Authorize
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let invalid = |error: Error| {
-            Error::Invalid(format!(
-                "Invalid authorized client at {origin}:{line_number}: {error}"
-            ))
+        let refused = |error: Error| Error::AuthorizedClient {
+            origin: origin.to_string(),
+            line: line_number,
+            error: Box::new(error),
         };
         let id_end = line.find(char::is_whitespace).unwrap_or(line.len());
         let (id, comment) = line.split_at(id_end);
-        let id = PublicKeyId::from_str(id).map_err(invalid)?;
-        let client = AuthorizedClient::new(id, comment).map_err(invalid)?;
+        let id = PublicKeyId::from_str(id).map_err(|error| refused(error.into()))?;
+        let client = AuthorizedClient::new(id, comment).map_err(refused)?;
         clients.insert(client.id, client.comment);
     }
     Ok(AuthorizedClients { clients })
@@ -747,10 +1052,10 @@ pub fn parse_authorized_client_entries(
 }
 
 pub fn load_authorized_clients(path: &Path) -> Result<AuthorizedClients> {
-    let content = std::fs::read_to_string(path).map_err(|source| Error::ReadFile {
-        kind: "authorized clients",
+    let content = std::fs::read_to_string(path).map_err(|error| Error::ReadFile {
+        kind: FileKind::AuthorizedClients,
         path: path.to_path_buf(),
-        source,
+        error,
     })?;
     parse_authorized_clients(&content, &path.display().to_string())
 }
@@ -758,208 +1063,9 @@ pub fn load_authorized_clients(path: &Path) -> Result<AuthorizedClients> {
 fn validate_comment(comment: &str) -> Result<&str> {
     let comment = comment.trim();
     if comment.contains(['\n', '\r']) {
-        return Err(Error::Invalid(
-            "Authorized-client comment must not contain line breaks".to_string(),
-        ));
+        return Err(Error::CommentLineBreak);
     }
     Ok(comment)
-}
-
-/// Write a private key file without overwriting by default. On Unix the file
-/// is created and retained with mode `0600`, including forced overwrites,
-/// which replace the target atomically via a temporary file.
-pub fn write_private_key_file(path: &Path, content: &str, force: bool) -> Result<()> {
-    let write_error = |source| Error::WriteFile {
-        path: path.to_path_buf(),
-        source,
-    };
-
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent).map_err(write_error)?;
-    }
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    if !force {
-        let mut file = options.open(path).map_err(|source| {
-            if source.kind() == std::io::ErrorKind::AlreadyExists {
-                Error::FileExists(path.to_path_buf())
-            } else {
-                write_error(source)
-            }
-        })?;
-        return write_and_sync(&mut file, content).map_err(write_error);
-    }
-
-    let mut suffix = [0; 8];
-    getrandom::fill(&mut suffix)
-        .map_err(|error| write_error(std::io::Error::other(error.to_string())))?;
-    let mut temp_name = std::ffi::OsString::from(".");
-    temp_name.push(path.file_name().unwrap_or_default());
-    temp_name.push(format!(".{}.tmp", BASE64.encode(suffix)));
-    let temp_path = path.with_file_name(temp_name);
-
-    let result = options
-        .open(&temp_path)
-        .and_then(|mut file| write_and_sync(&mut file, content))
-        .and_then(|()| std::fs::rename(&temp_path, path))
-        .map_err(write_error);
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp_path);
-    }
-    result
-}
-
-fn write_and_sync(file: &mut std::fs::File, content: &str) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(content.as_bytes())?;
-    file.sync_all()
-}
-
-/// The role a command acts for, which decides the one name of a key it
-/// gives: a client's key is named by its public key ID, a server's by its
-/// server fingerprint.
-#[cfg(feature = "commands")]
-#[derive(Clone, Copy)]
-enum Role {
-    Client,
-    Server,
-}
-
-#[cfg(feature = "commands")]
-impl Role {
-    /// The JSON field that holds `public_key`'s name in this role, and the
-    /// name.
-    fn name(self, public_key: &PublicKey) -> (&'static str, String) {
-        match self {
-            Role::Client => ("public_key_id", public_key.id().to_string()),
-            Role::Server => ("fingerprint", public_key.fingerprint().to_string()),
-        }
-    }
-}
-
-#[cfg(feature = "commands")]
-fn generate_key_command(role: Role, output: Option<&Path>, force: bool, json: bool) -> Result<()> {
-    let private_key = PrivateKey::generate()?;
-    if json {
-        let (field, name) = role.name(&private_key.public_key());
-        println!(
-            "{}",
-            serde_json::json!({ field: name, "private_key": private_key.to_token() })
-        );
-        return Ok(());
-    }
-    let created = SystemTime::now();
-    let key_file = match role {
-        Role::Client => private_key.to_client_key_file(created),
-        Role::Server => private_key.to_server_key_file(created),
-    };
-    if let Some(path) = output.filter(|path| path.as_os_str() != "-") {
-        write_private_key_file(path, &key_file, force)?;
-    } else {
-        print!("{key_file}");
-    }
-    Ok(())
-}
-
-#[cfg(feature = "commands")]
-fn show_key_command(role: Role, path: &Path, json: bool) -> Result<()> {
-    let (field, name) = role.name(&load_private_key(path)?.public_key());
-    if json {
-        println!("{}", serde_json::json!({ field: name }));
-    } else {
-        println!("{name}");
-    }
-    Ok(())
-}
-
-/// Shared implementation for application and standalone
-/// `generate-client-key` commands: generate a key and write its client key
-/// file ([`PrivateKey::to_client_key_file`]) to `output`, or to stdout when
-/// there is none or it is `-`. With `json`, print the key's public key ID
-/// and private token as one JSON object instead.
-#[cfg(feature = "commands")]
-pub fn generate_client_key_command(output: Option<&Path>, force: bool, json: bool) -> Result<()> {
-    generate_key_command(Role::Client, output, force, json)
-}
-
-/// Shared implementation for application and standalone
-/// `generate-server-key` commands: generate a key and write its server key
-/// file ([`PrivateKey::to_server_key_file`]) to `output`, or to stdout when
-/// there is none or it is `-`. With `json`, print the key's server
-/// fingerprint and private token as one JSON object instead.
-#[cfg(feature = "commands")]
-pub fn generate_server_key_command(output: Option<&Path>, force: bool, json: bool) -> Result<()> {
-    generate_key_command(Role::Server, output, force, json)
-}
-
-/// Shared implementation for application and standalone `show-client-key`
-/// commands: print a private key file's public key ID, which a server lists
-/// among its authorized clients.
-#[cfg(feature = "commands")]
-pub fn show_client_key_command(path: &Path, json: bool) -> Result<()> {
-    show_key_command(Role::Client, path, json)
-}
-
-/// Shared implementation for application and standalone `show-server-key`
-/// commands: print a private key file's server fingerprint, which the
-/// server's clients pin.
-#[cfg(feature = "commands")]
-pub fn show_server_key_command(path: &Path, json: bool) -> Result<()> {
-    show_key_command(Role::Server, path, json)
-}
-
-/// Format a timestamp as an RFC 3339 UTC instant without pulling a time crate
-/// into every consumer.
-pub fn rfc3339_utc(time: SystemTime) -> String {
-    let seconds = time
-        .duration_since(UNIX_EPOCH)
-        .map(|since_epoch| since_epoch.as_secs())
-        .unwrap_or(0);
-    let (year, month, day) = civil_from_days((seconds / 86_400) as i64);
-    let seconds_of_day = seconds % 86_400;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        seconds_of_day / 3600,
-        (seconds_of_day % 3600) / 60,
-        seconds_of_day % 60
-    )
-}
-
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let shifted = days + 719_468;
-    let era = if shifted >= 0 {
-        shifted
-    } else {
-        shifted - 146_096
-    } / 146_097;
-    let day_of_era = (shifted - era * 146_097) as u64;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = (day_of_year - (153 * month_index + 2) / 5 + 1) as u32;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    } as u32;
-    let year = year_of_era as i64 + era * 400;
-    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 #[cfg(test)]
@@ -1118,27 +1224,270 @@ mod tests {
 
         let id = private_key.public_key().id().to_string();
         let bare_seed = format!("{PRIVATE_KEY_PREFIX}{}", BASE64.encode(private_key.seed()));
-        for not_a_token in [
-            "",
-            "nope",
-            PRIVATE_KEY_PREFIX,
-            encoded,
+        for (not_a_token, kind) in [
+            ("", TokenErrorKind::Prefix),
+            ("nope", TokenErrorKind::Prefix),
+            (encoded, TokenErrorKind::Prefix),
             // Another prefix, a public key ID, and the token not trimmed.
-            &format!("ed25519-sec:{encoded}"),
-            &id,
-            &format!(" {token}"),
-            // No checksum, a character short, one too many, not base64url.
-            &bare_seed,
-            &token[..token.len() - 1],
-            &format!("{token}AAAA"),
-            &format!("{PRIVATE_KEY_PREFIX}{}", "!".repeat(48)),
+            (
+                format!("ed25519-sec:{encoded}").as_str(),
+                TokenErrorKind::Prefix,
+            ),
+            (id.as_str(), TokenErrorKind::Prefix),
+            (format!(" {token}").as_str(), TokenErrorKind::Prefix),
+            // Not base64url.
+            (
+                format!("{PRIVATE_KEY_PREFIX}{}", "!".repeat(48)).as_str(),
+                TokenErrorKind::Encoding,
+            ),
+            // Nothing after the prefix, no checksum, and three bytes too
+            // many.
+            (PRIVATE_KEY_PREFIX, TokenErrorKind::Length),
+            (bare_seed.as_str(), TokenErrorKind::Length),
+            (format!("{token}AAAA").as_str(), TokenErrorKind::Length),
+        ] {
+            assert_eq!(refusal(not_a_token), kind, "{not_a_token}");
+        }
+        // A character short is not base64url, or decodes a byte short, as
+        // the character now last falls.
+        assert!(matches!(
+            refusal(&token[..token.len() - 1]),
+            TokenErrorKind::Encoding | TokenErrorKind::Length
+        ));
+
+        // Every typo of a public key ID is told as one too: its last
+        // character carries bits no byte uses, and one mistyped there is not
+        // base64url, yet is the ID mistyped all the same.
+        for mistyped in typos(&id, PUBLIC_KEY_ID_PREFIX) {
+            let refused = mistyped.parse::<PublicKeyId>().unwrap_err();
+            assert_eq!(refused.kind(), TokenErrorKind::Mistyped, "{mistyped}");
+        }
+        let kind = |text: &str| text.parse::<PublicKeyId>().unwrap_err().kind();
+        // Longer or shorter, or with a character that is not base64url, it
+        // is not the ID mistyped.
+        assert_eq!(kind(&format!("{id}A")), TokenErrorKind::Length);
+        assert_eq!(kind(&id[..id.len() - 2]), TokenErrorKind::Length);
+        assert_eq!(
+            kind(&format!("{}!", &id[..id.len() - 1])),
+            TokenErrorKind::Encoding
+        );
+    }
+
+    /// Every refusal says what was refused and how, in the error's type and
+    /// not only in its message.
+    #[test]
+    fn errors_say_what_was_refused_and_how() {
+        // Each error crosses threads and converts into a boxed or `anyhow`
+        // error, as the applications carry them.
+        fn portable<T: std::error::Error + Send + Sync + 'static>() {}
+        portable::<Error>();
+        portable::<TokenError>();
+        portable::<KeyFileError>();
+
+        let private_key = key(42);
+        let public_key = private_key.public_key();
+        let token = private_key.to_token();
+        let id = public_key.id().to_string();
+        let fingerprint = public_key.fingerprint().to_string();
+        let mistyped = |text: &str, prefix: &str| typos(text, prefix).swap_remove(0);
+
+        // Tokens: which one, and how it was refused.
+        let refused = PrivateKey::check_token(&mistyped(&token, PRIVATE_KEY_PREFIX)).unwrap_err();
+        assert_eq!(
+            (refused.token(), refused.kind()),
+            (Token::PrivateKey, TokenErrorKind::Mistyped)
+        );
+        match PrivateKey::from_str(&mistyped(&token, PRIVATE_KEY_PREFIX)) {
+            Err(Error::Token(error)) => assert_eq!(error, refused),
+            other => panic!("{other:?}"),
+        }
+        let kinds = |error: TokenError| (error.token(), error.kind());
+        assert_eq!(
+            kinds(
+                mistyped(&id, PUBLIC_KEY_ID_PREFIX)
+                    .parse::<PublicKeyId>()
+                    .unwrap_err()
+            ),
+            (Token::PublicKeyId, TokenErrorKind::Mistyped)
+        );
+        assert_eq!(
+            kinds(fingerprint.parse::<PublicKeyId>().unwrap_err()),
+            (Token::PublicKeyId, TokenErrorKind::OtherToken)
+        );
+        assert_eq!(
+            kinds(id.parse::<Fingerprint>().unwrap_err()),
+            (Token::Fingerprint, TokenErrorKind::OtherToken)
+        );
+        for (text, kind) in [
+            ("SHA512:AAAA", TokenErrorKind::Prefix),
+            ("SHA384:!!!!", TokenErrorKind::Encoding),
+            ("SHA384:AAAA", TokenErrorKind::Length),
         ] {
             assert_eq!(
-                refusal(not_a_token),
-                TokenErrorKind::Malformed,
-                "{not_a_token}"
+                kinds(text.parse::<Fingerprint>().unwrap_err()),
+                (Token::Fingerprint, kind),
+                "{text}"
             );
         }
+        for (text, kind) in [
+            ("ed25519-pub:AAAA", TokenErrorKind::Prefix),
+            ("mldsa87-pub:!!!!", TokenErrorKind::Encoding),
+            ("mldsa87-pub:AAAA", TokenErrorKind::Length),
+        ] {
+            assert_eq!(
+                kinds(text.parse::<PublicKey>().unwrap_err()),
+                (Token::PublicKey, kind),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            kinds(PublicKey::from_bytes(&[0; PUBLIC_KEY_LENGTH - 1]).unwrap_err()),
+            (Token::PublicKey, TokenErrorKind::Length)
+        );
+
+        // A key file: how, which line, and why that line was not read.
+        let key_file = |content: &str| match parse_private_key(content, "fixture") {
+            Err(Error::KeyFile(error)) => {
+                assert_eq!(error.origin(), "fixture");
+                error
+            }
+            other => panic!("{other:?}"),
+        };
+        let other_id = key(1).public_key().id().to_string();
+        for (content, kind, line) in [
+            ("nope", KeyFileErrorKind::UnknownLine, None),
+            ("# only comments\n", KeyFileErrorKind::NoPrivateKey, None),
+            (
+                format!("{token}\n{token}").as_str(),
+                KeyFileErrorKind::RepeatedLine,
+                Some(Token::PrivateKey),
+            ),
+            (
+                format!("{id}\n{id}\n{token}").as_str(),
+                KeyFileErrorKind::RepeatedLine,
+                Some(Token::PublicKeyId),
+            ),
+            (
+                format!("{fingerprint} server\n{token}").as_str(),
+                KeyFileErrorKind::LineNotBare,
+                Some(Token::Fingerprint),
+            ),
+            (
+                format!("{token} alice laptop").as_str(),
+                KeyFileErrorKind::LineNotBare,
+                Some(Token::PrivateKey),
+            ),
+            (
+                format!("{other_id}\n{token}").as_str(),
+                KeyFileErrorKind::Mismatch,
+                Some(Token::PublicKeyId),
+            ),
+        ] {
+            let error = key_file(content);
+            assert_eq!((error.kind(), error.line()), (kind, line), "{error}");
+            assert!(error.cause().is_none(), "{error}");
+            assert!(!error.to_string().contains(&token), "{error}");
+        }
+        for (content, line, cause) in [
+            (
+                mistyped(&token, PRIVATE_KEY_PREFIX),
+                Token::PrivateKey,
+                TokenErrorKind::Mistyped,
+            ),
+            (
+                format!("{}\n{token}", mistyped(&id, PUBLIC_KEY_ID_PREFIX)),
+                Token::PublicKeyId,
+                TokenErrorKind::Mistyped,
+            ),
+            (
+                format!("SHA384:AAAA\n{token}"),
+                Token::Fingerprint,
+                TokenErrorKind::Length,
+            ),
+        ] {
+            let error = key_file(&content);
+            assert_eq!(
+                (error.kind(), error.line()),
+                (KeyFileErrorKind::InvalidLine, Some(line)),
+                "{error}"
+            );
+            match error.cause() {
+                Some(Error::Token(refused)) => {
+                    assert_eq!((refused.token(), refused.kind()), (line, cause));
+                    assert!(error.to_string().ends_with(&refused.to_string()));
+                }
+                other => panic!("{other:?}"),
+            }
+            // The refused token is reached the same way wherever it was read.
+            let refused = Error::KeyFile(error);
+            assert_eq!(
+                refused
+                    .token_error()
+                    .map(|token| (token.token(), token.kind())),
+                Some((line, cause))
+            );
+        }
+
+        // An authorized-clients document: where, and why.
+        let document = format!(
+            "# clients\n{id} alice\n{}",
+            mistyped(&id, PUBLIC_KEY_ID_PREFIX)
+        );
+        match parse_authorized_clients(&document, "fixture") {
+            Err(Error::AuthorizedClient {
+                origin,
+                line: 3,
+                error,
+                ..
+            }) => {
+                assert_eq!(origin, "fixture");
+                assert!(matches!(
+                    *error,
+                    Error::Token(ref refused) if refused.kind() == TokenErrorKind::Mistyped
+                ));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            parse_authorized_clients(&document, "fixture")
+                .unwrap_err()
+                .token_error()
+                .map(TokenError::kind),
+            Some(TokenErrorKind::Mistyped)
+        );
+        assert!(Error::CommentLineBreak.token_error().is_none());
+        assert!(matches!(
+            parse_authorized_clients(&format!("{id} alice\rbob"), "fixture"),
+            Err(Error::AuthorizedClient { line: 1, ref error, .. })
+                if matches!(**error, Error::CommentLineBreak)
+        ));
+        assert!(matches!(
+            AuthorizedClient::new(public_key.id(), "alice\nbob"),
+            Err(Error::CommentLineBreak)
+        ));
+
+        // A file that cannot be read: which kind, which path, and why.
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing");
+        match load_private_key(&missing) {
+            Err(Error::ReadFile {
+                kind: FileKind::PrivateKey,
+                path,
+                error,
+                ..
+            }) => {
+                assert_eq!(path, missing);
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            load_authorized_clients(&missing),
+            Err(Error::ReadFile {
+                kind: FileKind::AuthorizedClients,
+                ..
+            })
+        ));
     }
 
     /// A checksum is bound to its token's prefix, and a hash or a seed with
@@ -1268,87 +1617,10 @@ mod tests {
         assert!(error.contains("server fingerprint"), "{error}");
     }
 
+    /// A key file may hold both of the key's names, with `#` lines between
+    /// them.
     #[test]
-    fn client_key_file_round_trips_and_its_id_line_is_an_entry() {
-        let private_key = key(42);
-        let entry = private_key.public_key().id();
-        let file = private_key.to_client_key_file(UNIX_EPOCH);
-
-        assert_eq!(
-            file,
-            format!(
-                "# ML-DSA-87 client authentication key\n\
-                 # Created: 1970-01-01T00:00:00Z\n\
-                 #\n\
-                 # Public key ID: to authorize this client, add this line to a server's\n\
-                 # authorized-clients file, optionally followed by a space and a comment\n\
-                 # naming the client (such as \"alice laptop\").\n\
-                 {entry}\n\
-                 #\n\
-                 # Private key, keep secret:\n\
-                 {}\n",
-                private_key.to_token()
-            )
-        );
-        assert!(!file.contains(FINGERPRINT_PREFIX));
-        assert_eq!(
-            parse_private_key(&file, "fixture").unwrap().to_token(),
-            private_key.to_token()
-        );
-
-        let line = file
-            .lines()
-            .find(|line| line.starts_with(PUBLIC_KEY_ID_PREFIX))
-            .unwrap();
-        let authorized =
-            parse_authorized_clients(&format!("{line} alice laptop"), "fixture").unwrap();
-        assert_eq!(
-            authorized.comment(&private_key.public_key()),
-            Some("alice laptop")
-        );
-    }
-
-    #[test]
-    fn server_key_file_round_trips_and_its_fingerprint_line_is_a_pin() {
-        let private_key = key(42);
-        let fingerprint = private_key.public_key().fingerprint();
-        let file = private_key.to_server_key_file(UNIX_EPOCH);
-
-        assert_eq!(
-            file,
-            format!(
-                "# ML-DSA-87 server authentication key\n\
-                 # Created: 1970-01-01T00:00:00Z\n\
-                 #\n\
-                 # Server fingerprint: this server's clients pin this line.\n\
-                 {fingerprint}\n\
-                 #\n\
-                 # Private key, keep secret:\n\
-                 {}\n",
-                private_key.to_token()
-            )
-        );
-        assert!(!file.contains(PUBLIC_KEY_ID_PREFIX));
-        assert_eq!(
-            parse_private_key(&file, "fixture").unwrap().to_token(),
-            private_key.to_token()
-        );
-
-        let pin = file
-            .lines()
-            .find(|line| line.starts_with(FINGERPRINT_PREFIX))
-            .unwrap();
-        assert!(
-            pin.parse::<Fingerprint>()
-                .unwrap()
-                .matches(&private_key.public_key())
-        );
-    }
-
-    /// The file 0.2.0 and 0.2.1 generated, holding both of the key's names,
-    /// which every 0.2 release reads.
-    #[test]
-    fn key_file_with_both_names_still_parses() {
+    fn key_file_may_hold_both_names() {
         let private_key = key(42);
         let fingerprint = private_key.public_key().fingerprint();
         let entry = private_key.public_key().id();
@@ -1501,62 +1773,5 @@ mod tests {
             format!("{public_key:?}"),
             format!("PublicKey({:?})", public_key.fingerprint().to_string())
         );
-    }
-
-    #[test]
-    fn writes_without_overwriting() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("nested/client.key");
-        write_private_key_file(&path, "first", false).unwrap();
-        assert!(matches!(
-            write_private_key_file(&path, "second", false),
-            Err(Error::FileExists(_))
-        ));
-        write_private_key_file(&path, "second", true).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-    }
-
-    #[cfg(feature = "commands")]
-    #[test]
-    fn role_commands_write_a_key_file_naming_the_key_for_that_role_only() {
-        let directory = tempfile::tempdir().unwrap();
-
-        let client = directory.path().join("client.key");
-        generate_client_key_command(Some(&client), false, false).unwrap();
-        let content = std::fs::read_to_string(&client).unwrap();
-        let public_key = parse_private_key(&content, "fixture").unwrap().public_key();
-        let id = public_key.id().to_string();
-        assert!(content.lines().any(|line| line == id));
-        assert!(!content.contains(FINGERPRINT_PREFIX));
-
-        let server = directory.path().join("server.key");
-        generate_server_key_command(Some(&server), false, false).unwrap();
-        let content = std::fs::read_to_string(&server).unwrap();
-        let public_key = parse_private_key(&content, "fixture").unwrap().public_key();
-        let fingerprint = public_key.fingerprint().to_string();
-        assert!(content.lines().any(|line| line == fingerprint));
-        assert!(!content.contains(PUBLIC_KEY_ID_PREFIX));
-
-        // A key has no role of its own: either file shows either name.
-        for path in [&client, &server] {
-            for json in [false, true] {
-                show_client_key_command(path, json).unwrap();
-                show_server_key_command(path, json).unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn formats_the_unix_epoch() {
-        assert_eq!(rfc3339_utc(UNIX_EPOCH), "1970-01-01T00:00:00Z");
     }
 }

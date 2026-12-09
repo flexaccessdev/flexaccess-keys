@@ -1,6 +1,6 @@
 [package]
 name = "flexaccess-keys"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 description = "Shared ML-DSA-87 authentication key format and tooling for FlexAccess applications"
 license = "MIT"
@@ -8,8 +8,7 @@ repository = "https://github.com/flexaccessdev/flexaccess-keys"
 
 [features]
 default = []
-commands = ["dep:serde_json"]
-cli = ["commands", "dep:clap"]
+cli = ["dep:clap", "dep:serde_json"]
 
 [dependencies]
 # ML-DSA-87 (FIPS 204) through AWS-LC. `prebuilt-nasm` builds the Windows

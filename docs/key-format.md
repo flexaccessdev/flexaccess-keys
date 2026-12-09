@@ -159,7 +159,7 @@ document of whoever accepts it, and is written there.
 
 A parser reads both files with one set of rules, and does not tell a client's
 key file from a server's. It also reads a file that holds both hash lines,
-which releases before 0.2.2 wrote.
+which releases before 0.3.0 wrote.
 
 Parsing rules:
 
@@ -168,7 +168,7 @@ Parsing rules:
 - Every remaining line starts with `mldsa87-sec:`, `mldsa87-id:` or
   `SHA384:`; any other line is an error. They may appear in any order.
 - Exactly one `mldsa87-sec:` line must remain; zero or more than one is an
-  error.
+  error. It must hold nothing after its token.
 - At most one `mldsa87-id:` line and at most one `SHA384:` line may
   remain, and each must hold nothing after its value. Each must name the public
   key derived from the private token; one naming a different key, such as one
