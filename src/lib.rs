@@ -104,6 +104,53 @@ impl std::error::Error for Error {
     }
 }
 
+/// Why a checksummed token, a private token or a public key ID, was not
+/// read: [`kind`](Self::kind) tells one that was mistyped from text that is
+/// not such a token at all. Its message never echoes the token or any
+/// character of it: it may be a private key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenError {
+    kind: TokenErrorKind,
+    message: String,
+}
+
+/// The two ways a checksummed token is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TokenErrorKind {
+    /// Not a token of this kind: another prefix, characters that are not
+    /// base64url, or another length.
+    Malformed,
+    /// A token of this kind whose checksum does not match: it was mistyped.
+    Mistyped,
+}
+
+impl TokenError {
+    pub fn kind(&self) -> TokenErrorKind {
+        self.kind
+    }
+
+    fn malformed(message: String) -> Self {
+        Self {
+            kind: TokenErrorKind::Malformed,
+            message,
+        }
+    }
+}
+
+impl fmt::Display for TokenError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TokenError {}
+
+impl From<TokenError> for Error {
+    fn from(error: TokenError) -> Self {
+        Self::Invalid(error.message)
+    }
+}
+
 /// The checksum of `payload` in a token that starts with `prefix`.
 fn checksum(prefix: &str, payload: &[u8]) -> [u8; CHECKSUM_LENGTH] {
     let mut context = Context::new(&SHA384);
@@ -132,17 +179,17 @@ fn decode_checked<const N: usize>(
     token: &str,
     prefix: &str,
     what: &str,
-) -> Result<Zeroizing<[u8; N]>> {
+) -> std::result::Result<Zeroizing<[u8; N]>, TokenError> {
     let encoded = token
         .strip_prefix(prefix)
-        .ok_or_else(|| Error::Invalid(format!("{what} must start with '{prefix}'")))?;
+        .ok_or_else(|| TokenError::malformed(format!("{what} must start with '{prefix}'")))?;
     let bytes = Zeroizing::new(
         BASE64
             .decode(encoded)
-            .map_err(|_| Error::Invalid(format!("{what} is not valid base64url")))?,
+            .map_err(|_| TokenError::malformed(format!("{what} is not valid base64url")))?,
     );
     if bytes.len() != N + CHECKSUM_LENGTH {
-        return Err(Error::Invalid(format!(
+        return Err(TokenError::malformed(format!(
             "{what} must decode to {} bytes ({N} bytes and a {CHECKSUM_LENGTH}-byte checksum), \
              got {}",
             N + CHECKSUM_LENGTH,
@@ -151,9 +198,10 @@ fn decode_checked<const N: usize>(
     }
     let (payload, check) = bytes.split_at(N);
     if check != checksum(prefix, payload) {
-        return Err(Error::Invalid(format!(
-            "{what} checksum does not match: check it for a mistyped character"
-        )));
+        return Err(TokenError {
+            kind: TokenErrorKind::Mistyped,
+            message: format!("{what} checksum does not match: check it for a mistyped character"),
+        });
     }
     let mut decoded = Zeroizing::new([0; N]);
     decoded.copy_from_slice(payload);
@@ -410,6 +458,17 @@ impl PrivateKey {
     /// The private token: `mldsa87-sec:`, then the seed and its checksum.
     pub fn to_token(&self) -> String {
         encode_checked(PRIVATE_KEY_PREFIX, self.seed())
+    }
+
+    /// Whether `token` is a private token, and if not, whether it was
+    /// mistyped or is no private token at all. Parsing a token
+    /// ([`FromStr`]) refuses exactly what this refuses, with the same
+    /// message; a token that passes fails to parse only if AWS-LC itself
+    /// fails to expand its seed ([`from_seed`](Self::from_seed)). That lets
+    /// a caller holding a stored key tell a key that is not one from a
+    /// fault that says nothing about the key.
+    pub fn check_token(token: &str) -> std::result::Result<(), TokenError> {
+        decode_checked::<SEED_LENGTH>(token, PRIVATE_KEY_PREFIX, "Private key").map(|_| ())
     }
 
     /// Sign an application-defined domain-separated message. The signature
@@ -966,6 +1025,58 @@ mod tests {
             .to_string();
         assert!(error.contains("fixture:1"), "{error}");
         assert!(error.contains("checksum does not match"), "{error}");
+    }
+
+    /// [`PrivateKey::check_token`] says which refusal a token gets, and
+    /// parsing refuses the same tokens with the same words.
+    #[test]
+    fn check_token_tells_a_mistyped_token_from_what_is_not_one() {
+        let private_key = key(42);
+        let token = private_key.to_token();
+        let encoded = &token[PRIVATE_KEY_PREFIX.len()..];
+        assert_eq!(PrivateKey::check_token(&token), Ok(()));
+
+        let refusal = |text: &str| {
+            let refused = PrivateKey::check_token(text).unwrap_err();
+            let parsed = PrivateKey::from_str(text).unwrap_err().to_string();
+            assert_eq!(refused.to_string(), parsed);
+            assert!(!parsed.contains(encoded), "{parsed}");
+            refused.kind()
+        };
+
+        // One wrong character anywhere, in the seed or in the checksum.
+        for mistyped in typos(&token, PRIVATE_KEY_PREFIX) {
+            assert_eq!(refusal(&mistyped), TokenErrorKind::Mistyped);
+        }
+        // The seed's checksum under another prefix is not the token's.
+        let mut bytes = private_key.seed().to_vec();
+        bytes.extend_from_slice(&checksum(PUBLIC_KEY_ID_PREFIX, private_key.seed()));
+        let other = format!("{PRIVATE_KEY_PREFIX}{}", BASE64.encode(bytes));
+        assert_eq!(refusal(&other), TokenErrorKind::Mistyped);
+
+        let id = private_key.public_key().id().to_string();
+        let bare_seed = format!("{PRIVATE_KEY_PREFIX}{}", BASE64.encode(private_key.seed()));
+        for not_a_token in [
+            "",
+            "nope",
+            PRIVATE_KEY_PREFIX,
+            encoded,
+            // Another prefix, a public key ID, and the token not trimmed.
+            &format!("ed25519-sec:{encoded}"),
+            &id,
+            &format!(" {token}"),
+            // No checksum, a character short, one too many, not base64url.
+            &bare_seed,
+            &token[..token.len() - 1],
+            &format!("{token}AAAA"),
+            &format!("{PRIVATE_KEY_PREFIX}{}", "!".repeat(48)),
+        ] {
+            assert_eq!(
+                refusal(not_a_token),
+                TokenErrorKind::Malformed,
+                "{not_a_token}"
+            );
+        }
     }
 
     /// A checksum is bound to its token's prefix, and a hash or a seed with
