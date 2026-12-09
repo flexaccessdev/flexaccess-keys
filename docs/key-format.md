@@ -115,32 +115,51 @@ RFC 4253 §8.)
 
 ## Private-key file
 
-A key file does not know whether it will be a client's or a server's, so the
-canonical private-key file holds both forms of the key's hash and its private
-token, each on a line of its own, with `#` lines explaining them:
+A key has no role of its own, but a key file is written for one. The
+canonical private-key file holds the private token and, above it, the one
+form of the key's hash its role uses, each on a line of its own, with `#`
+lines explaining them. A client's key file holds the public key ID:
 
 ```text
-# ML-DSA-87 authentication key
+# ML-DSA-87 client authentication key
 # Created: <RFC 3339 UTC instant, e.g. 2026-12-03T19:00:00Z>
 #
-# Public key ID: to authorize this key, add this line to a server's
+# Public key ID: to authorize this client, add this line to a server's
 # authorized-clients file, optionally followed by a space and a comment
 # naming the client (such as "alice laptop").
 mldsa87-id:<hash and checksum>
 #
-# Server fingerprint: if this is a server's key, its clients pin this line.
+# Private key, keep secret:
+mldsa87-sec:<private seed and checksum>
+```
+
+A server's key file holds the server fingerprint:
+
+```text
+# ML-DSA-87 server authentication key
+# Created: <RFC 3339 UTC instant, e.g. 2026-12-03T19:00:00Z>
+#
+# Server fingerprint: this server's clients pin this line.
 SHA384:<hash>
 #
 # Private key, keep secret:
 mldsa87-sec:<private seed and checksum>
 ```
 
+Neither file holds the other role's form, so the only hash in a key file is
+the one its owner hands out. The other form can still be derived from the
+private token, for a key that serves in both roles.
+
 No value line carries anything else, so a person copies any one whole by
-selecting its line, and a program finds any one by its prefix. The
-`mldsa87-id:` line on its own is a valid
+selecting its line, and a program finds any one by its prefix. A client key
+file's `mldsa87-id:` line on its own is a valid
 [authorized-clients](#authorized-clients-document) entry. The file holds no
 [comment](#comments): a comment names a client in the authorized-clients
 document of whoever accepts it, and is written there.
+
+A parser reads both files with one set of rules, and does not tell a client's
+key file from a server's. It also reads a file that holds both hash lines,
+which releases before 0.2.2 wrote.
 
 Parsing rules:
 
@@ -155,7 +174,8 @@ Parsing rules:
   key derived from the private token; one naming a different key, such as one
   left stale after the private token was replaced, is an error.
 - The `#` lines and both hash lines are optional: a file containing only the
-  bare `mldsa87-sec:` token is valid.
+  bare `mldsa87-sec:` token is valid, and so is one holding either hash line
+  or both.
 
 Files are created with mode `0600` on Unix, are not overwritten unless the
 caller forces it, and forced overwrites replace the target atomically.

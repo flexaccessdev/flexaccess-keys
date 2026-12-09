@@ -12,10 +12,13 @@ struct Args {
     command: Command,
 }
 
+// Each variant is a command's name, and every command acts on a key.
+#[allow(clippy::enum_variant_names)]
 #[derive(Subcommand)]
 enum Command {
-    /// Generate an ML-DSA-87 authentication private key
-    GenerateAuthKey {
+    /// Generate a client's ML-DSA-87 authentication private key, with the
+    /// public key ID a server lists among its authorized clients
+    GenerateClientKey {
         /// Path where the private key file is saved ("-" means stdout)
         #[arg(short, long, conflicts_with = "json")]
         output: Option<PathBuf>,
@@ -24,24 +27,47 @@ enum Command {
         #[arg(long, requires = "output")]
         force: bool,
 
-        /// Print the public key ID, server fingerprint and private key as JSON
+        /// Print the public key ID and private key as JSON
         #[arg(long)]
         json: bool,
     },
 
-    /// Print a private key file's public key ID, to add to a server's
+    /// Generate a server's ML-DSA-87 authentication private key, with the
+    /// server fingerprint its clients pin
+    GenerateServerKey {
+        /// Path where the private key file is saved ("-" means stdout)
+        #[arg(short, long, conflicts_with = "json")]
+        output: Option<PathBuf>,
+
+        /// Overwrite an existing output file
+        #[arg(long, requires = "output")]
+        force: bool,
+
+        /// Print the server fingerprint and private key as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print a client private key file's public key ID, to add to a server's
     /// authorized-clients file
-    ShowAuthKey {
+    ShowClientKey {
         /// Path to the ML-DSA-87 authentication private key file
         #[arg(long)]
         private_key_file: PathBuf,
 
-        /// Print the key's server fingerprint, which clients pin, instead of
-        /// its public key ID
+        /// Print the public key ID as JSON
         #[arg(long)]
-        fingerprint: bool,
+        json: bool,
+    },
 
-        /// Print the public key ID (or server fingerprint) as JSON
+    /// Print a server private key file's server fingerprint, for its clients
+    /// to pin
+    ShowServerKey {
+        /// Path to the ML-DSA-87 authentication private key file
+        #[arg(long)]
+        private_key_file: PathBuf,
+
+        /// Print the server fingerprint as JSON
         #[arg(long)]
         json: bool,
     },
@@ -79,23 +105,31 @@ fn main() -> ExitCode {
 
 fn run() -> flexaccess_keys::Result<()> {
     match Args::parse().command {
-        Command::GenerateAuthKey {
+        Command::GenerateClientKey {
             output,
             force,
             json,
-        } => flexaccess_keys::generate_auth_key_command(
+        } => flexaccess_keys::generate_client_key_command(
             output.map(expand_tilde).as_deref(),
             force,
             json,
         ),
-        Command::ShowAuthKey {
-            private_key_file,
-            fingerprint,
+        Command::GenerateServerKey {
+            output,
+            force,
             json,
-        } => flexaccess_keys::show_auth_key_command(
-            &expand_tilde(private_key_file),
-            fingerprint,
+        } => flexaccess_keys::generate_server_key_command(
+            output.map(expand_tilde).as_deref(),
+            force,
             json,
         ),
+        Command::ShowClientKey {
+            private_key_file,
+            json,
+        } => flexaccess_keys::show_client_key_command(&expand_tilde(private_key_file), json),
+        Command::ShowServerKey {
+            private_key_file,
+            json,
+        } => flexaccess_keys::show_server_key_command(&expand_tilde(private_key_file), json),
     }
 }

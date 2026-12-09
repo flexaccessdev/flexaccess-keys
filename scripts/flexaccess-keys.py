@@ -7,8 +7,14 @@
 or newer (any non-end-of-life release).
 
 Usage:
-  uv run flexaccess-keys.py generate-auth-key [-o FILE [--force]] [--json]
-  uv run flexaccess-keys.py show-auth-key --private-key-file FILE [--fingerprint] [--json]
+  uv run flexaccess-keys.py generate-client-key [-o FILE [--force]] [--json]
+  uv run flexaccess-keys.py generate-server-key [-o FILE [--force]] [--json]
+  uv run flexaccess-keys.py show-client-key --private-key-file FILE [--json]
+  uv run flexaccess-keys.py show-server-key --private-key-file FILE [--json]
+
+A client's key is named by its public key ID, which a server lists among its
+authorized clients; a server's key by its server fingerprint, which its
+clients pin. Each command gives only the one its role uses.
 
 `uv run` installs the `cryptography` dependency declared above into a
 throwaway environment. Without uv, run it with `python3` after
@@ -145,18 +151,24 @@ def private_key_from_seed(seed):
         )
 
 
-def key_file(created, public_key_id, fingerprint, private_token):
+def key_file(role, created, name, private_token):
+    """A key file for `role`, "client" or "server", holding the one name of
+    the key that role uses: a client's public key ID or a server's
+    fingerprint."""
+    if role == "client":
+        explanation = (
+            "# Public key ID: to authorize this client, add this line to a server's\n"
+            "# authorized-clients file, optionally followed by a space and a comment\n"
+            '# naming the client (such as "alice laptop").\n'
+        )
+    else:
+        explanation = "# Server fingerprint: this server's clients pin this line.\n"
     return (
-        "# ML-DSA-87 authentication key\n"
+        f"# ML-DSA-87 {role} authentication key\n"
         f"# Created: {created}\n"
         "#\n"
-        "# Public key ID: to authorize this key, add this line to a server's\n"
-        "# authorized-clients file, optionally followed by a space and a comment\n"
-        '# naming the client (such as "alice laptop").\n'
-        f"{public_key_id}\n"
-        "#\n"
-        "# Server fingerprint: if this is a server's key, its clients pin this line.\n"
-        f"{fingerprint}\n"
+        f"{explanation}"
+        f"{name}\n"
         "#\n"
         "# Private key, keep secret:\n"
         f"{private_token}\n"
@@ -205,7 +217,7 @@ def write_private_key_file(path, content, force):
         raise CliError(f"Failed to write private key file {path}: {error.strerror}")
 
 
-def generate_auth_key(args):
+def generate_key(args):
     if args.force and args.output is None:
         raise CliError("--force requires --output")
     # The private key is stored as its FIPS 204 seed.
@@ -215,26 +227,24 @@ def generate_auth_key(args):
     public_key_id, fingerprint = key_ids(private_key)
 
     if args.json:
-        print(
-            dump_json(
-                {
-                    "fingerprint": fingerprint,
-                    "private_key": private_token,
-                    "public_key_id": public_key_id,
-                }
-            )
-        )
+        # Fields in the binary's order, which sorts them.
+        if args.role == "client":
+            value = {"private_key": private_token, "public_key_id": public_key_id}
+        else:
+            value = {"fingerprint": fingerprint, "private_key": private_token}
+        print(dump_json(value))
         return
 
     created = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    content = key_file(created, public_key_id, fingerprint, private_token)
+    name = public_key_id if args.role == "client" else fingerprint
+    content = key_file(args.role, created, name, private_token)
     if args.output is None or args.output == "-":
         sys.stdout.write(content)
     else:
         write_private_key_file(os.path.expanduser(args.output), content, args.force)
 
 
-def show_auth_key(args):
+def show_key(args):
     path = os.path.expanduser(args.private_key_file)
     try:
         with open(path, "rb") as file:
@@ -298,10 +308,10 @@ def show_auth_key(args):
                 f"{expected}"
             )
 
-    if args.fingerprint:
-        print(dump_json({"fingerprint": fingerprint}) if args.json else fingerprint)
-    else:
+    if args.role == "client":
         print(dump_json({"public_key_id": public_key_id}) if args.json else public_key_id)
+    else:
+        print(dump_json({"fingerprint": fingerprint}) if args.json else fingerprint)
 
 
 def parser():
@@ -311,44 +321,47 @@ def parser():
     )
     commands = root.add_subparsers(dest="command", metavar="COMMAND", required=True)
 
-    generate = commands.add_parser(
-        "generate-auth-key", help="Generate an ML-DSA-87 authentication private key"
+    roles = (
+        (
+            "client",
+            "the public key ID a server lists among its authorized clients",
+            "public key ID",
+            "Print a client private key file's public key ID, to add to a server's "
+            "authorized-clients file",
+        ),
+        (
+            "server",
+            "the server fingerprint its clients pin",
+            "server fingerprint",
+            "Print a server private key file's server fingerprint, for its clients to pin",
+        ),
     )
-    output = generate.add_mutually_exclusive_group()
-    output.add_argument(
-        "-o", "--output", help='Path where the private key file is saved ("-" means stdout)'
-    )
-    output.add_argument(
-        "--json",
-        action="store_true",
-        help="Print the public key ID, server fingerprint and private key as JSON",
-    )
-    generate.add_argument(
-        "--force", action="store_true", help="Overwrite an existing output file"
-    )
-    generate.set_defaults(run=generate_auth_key)
+    for role, generates, name, shows in roles:
+        generate = commands.add_parser(
+            f"generate-{role}-key",
+            help=f"Generate a {role}'s ML-DSA-87 authentication private key, with {generates}",
+        )
+        output = generate.add_mutually_exclusive_group()
+        output.add_argument(
+            "-o", "--output", help='Path where the private key file is saved ("-" means stdout)'
+        )
+        output.add_argument(
+            "--json", action="store_true", help=f"Print the {name} and private key as JSON"
+        )
+        generate.add_argument(
+            "--force", action="store_true", help="Overwrite an existing output file"
+        )
+        generate.set_defaults(run=generate_key, role=role)
 
-    show = commands.add_parser(
-        "show-auth-key",
-        help="Print a private key file's public key ID, to add to a server's authorized-clients file",
-    )
-    show.add_argument(
-        "--private-key-file",
-        required=True,
-        help="Path to the ML-DSA-87 authentication private key file",
-    )
-    show.add_argument(
-        "--fingerprint",
-        action="store_true",
-        help="Print the key's server fingerprint, which clients pin, instead of its "
-        "public key ID",
-    )
-    show.add_argument(
-        "--json",
-        action="store_true",
-        help="Print the public key ID (or server fingerprint) as JSON",
-    )
-    show.set_defaults(run=show_auth_key)
+    for role, generates, name, shows in roles:
+        show = commands.add_parser(f"show-{role}-key", help=shows)
+        show.add_argument(
+            "--private-key-file",
+            required=True,
+            help="Path to the ML-DSA-87 authentication private key file",
+        )
+        show.add_argument("--json", action="store_true", help=f"Print the {name} as JSON")
+        show.set_defaults(run=show_key, role=role)
     return root
 
 

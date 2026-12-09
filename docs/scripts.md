@@ -13,9 +13,15 @@ Both have the binary's commands and flags, and they write the same
 key-file format:
 
 ```text
-generate-auth-key [-o FILE [--force]] [--json]
-show-auth-key --private-key-file FILE [--fingerprint] [--json]
+generate-client-key [-o FILE [--force]] [--json]
+generate-server-key [-o FILE [--force]] [--json]
+show-client-key --private-key-file FILE [--json]
+show-server-key --private-key-file FILE [--json]
 ```
+
+The `client` commands give a key's `mldsa87-id:` public key ID, which a server
+lists among its authorized clients. The `server` commands give its `SHA384:`
+server fingerprint, which the server's clients pin.
 
 So a key made by either script can be read by the binary, by the Rust library,
 and by the other script. The same goes the other way.
@@ -40,31 +46,32 @@ short; read the one you use before generating keys with it.
 
 ## Usage
 
-Write a private key file with mode `0600` and append its public key ID to a
-server's authorized-clients file (a space and a comment naming the client may
+Write a client's private key file with mode `0600` and append its public key
+ID to a server's authorized-clients file (a space and a comment naming the client may
 follow it):
 
 ```bash
-node flexaccess-keys.mjs generate-auth-key --output client.key &&
-  id=$(node flexaccess-keys.mjs show-auth-key --private-key-file client.key) &&
+node flexaccess-keys.mjs generate-client-key --output client.key &&
+  id=$(node flexaccess-keys.mjs show-client-key --private-key-file client.key) &&
   printf '\n%s\n' "$id" >> authorized_clients
 ```
 
 The same in PowerShell (Windows PowerShell 5.1 or PowerShell 7):
 
 ```powershell
-node flexaccess-keys.mjs generate-auth-key --output client.key
+node flexaccess-keys.mjs generate-client-key --output client.key
 if ($?) {
-  $id = node flexaccess-keys.mjs show-auth-key --private-key-file client.key
+  $id = node flexaccess-keys.mjs show-client-key --private-key-file client.key
   if ($?) { Add-Content -Path authorized_clients -Value "`n$id" }
 }
 ```
 
-Print the server fingerprint a client pins to authenticate a server holding a
-key:
+Write a server's private key file and print the server fingerprint its clients
+pin:
 
 ```bash
-node flexaccess-keys.mjs show-auth-key --private-key-file server.key --fingerprint
+node flexaccess-keys.mjs generate-server-key --output server.key &&
+  node flexaccess-keys.mjs show-server-key --private-key-file server.key
 ```
 
 Swap `node flexaccess-keys.mjs` for `uv run flexaccess-keys.py`; nothing else
@@ -73,8 +80,10 @@ overwrite an existing file unless you pass `--force`, which replaces the file
 atomically. `--json` prints machine-readable output:
 
 ```bash
-node flexaccess-keys.mjs generate-auth-key --json
-# {"fingerprint":"SHA384:...","private_key":"mldsa87-sec:...","public_key_id":"mldsa87-id:..."}
+node flexaccess-keys.mjs generate-client-key --json
+# {"private_key":"mldsa87-sec:...","public_key_id":"mldsa87-id:..."}
+node flexaccess-keys.mjs generate-server-key --json
+# {"fingerprint":"SHA384:...","private_key":"mldsa87-sec:..."}
 ```
 
 Notes per script:
@@ -94,7 +103,9 @@ Notes per script:
 Each recipe below makes the same private token, public key ID and
 server fingerprint using only the underlying tools. Use one when you are
 building key generation into your own tooling and would rather not ship a
-script. The private token is the 32-byte FIPS 204 seed followed by its 4-byte
+script. The recipes show both forms of the hash; keep the one the key's role
+uses, the public key ID for a client's key or the server fingerprint for a
+server's. The private token is the 32-byte FIPS 204 seed followed by its 4-byte
 checksum, as unpadded URL-safe base64 (`+` → `-`, `/` → `_`, trailing `=`
 removed). The SHA-384 of the 2592-byte public key, encoded the same way,
 follows `SHA384:` in the server fingerprint; followed by its own checksum, it
@@ -149,25 +160,36 @@ hash=$(
 with no padding, so translating `+` and `/` to `-` and `_` gives the hash as
 the server fingerprint writes it.
 
-To write a private-key file the tooling parses (only the private token line is
-required; the `#` lines and both hash lines are optional). Unlike the
-binary, the `>` redirection overwrites an existing file, so pick a path that is
-not in use:
+To write a client's private-key file the tooling parses (only the private
+token line is required; the `#` lines and the hash line are optional). Unlike
+the binary, the `>` redirection overwrites an existing file, so pick a path
+that is not in use:
 
 ```bash
 [ -n "$hash" ] && {
-  echo "# ML-DSA-87 authentication key"
+  echo "# ML-DSA-87 client authentication key"
   echo "# Created: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "$(printf '%s' "$hash" | openssl base64 -d -A | token mldsa87-id:)"
-  echo "SHA384:$(printf '%s' "$hash" | tr '+/' '-_')"
   echo "$sec"
 } > client.key
 ```
 
+A server's key file holds the server fingerprint in place of the public key
+ID:
+
+```bash
+[ -n "$hash" ] && {
+  echo "# ML-DSA-87 server authentication key"
+  echo "# Created: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "SHA384:$(printf '%s' "$hash" | tr '+/' '-_')"
+  echo "$sec"
+} > server.key
+```
+
 #### Derive the hash from an existing private token
 
-The equivalent of `show-auth-key` (and, with `SHA384:`, of its
-`--fingerprint`). The seed and its checksum encode to exactly 48 base64
+The equivalent of `show-client-key` (the `mldsa87-id:` line) and of
+`show-server-key` (the `SHA384:` line). The seed and its checksum encode to exactly 48 base64
 characters, so there is no padding to restore; the seed is the first 32 of the
 36 bytes. Writing the seed out as a token again and comparing checks the
 checksum, so a mistyped key is reported instead of being read as another key.
@@ -347,9 +369,10 @@ print("SHA384:" + b64url(digest))
 Any tool can confirm a key made by another. For example:
 
 ```bash
-node flexaccess-keys.mjs show-auth-key --private-key-file client.key
-flexaccess-keys show-auth-key --private-key-file client.key
+node flexaccess-keys.mjs show-client-key --private-key-file client.key
+flexaccess-keys show-client-key --private-key-file client.key
 ```
 
-Every tool prints the same `mldsa87-id:` public key ID (and, with `--fingerprint`,
-the same `SHA384:` server fingerprint) for the same key file.
+Every tool prints the same `mldsa87-id:` public key ID (and, with
+`show-server-key`, the same `SHA384:` server fingerprint) for the same key
+file.

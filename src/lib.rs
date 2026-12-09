@@ -2,8 +2,8 @@
 //!
 //! This crate owns the app-independent `mldsa87-sec:` / `mldsa87-pub:` key
 //! format, `mldsa87-id:` public key IDs and `SHA384:` fingerprints,
-//! key-file rendering, authorized-clients parsing, and raw signing and
-//! verification. Applications remain responsible for their own
+//! client and server key-file rendering, authorized-clients parsing, and raw
+//! signing and verification. Applications remain responsible for their own
 //! domain-separated authentication transcripts and wire protocols.
 //!
 //! The two values a person copies into a configuration by hand, the private
@@ -482,28 +482,44 @@ impl PrivateKey {
         Ok(signature)
     }
 
-    /// Render the canonical key file: the key's public key ID, its server
-    /// fingerprint and its private token, each on a line of its own, with `#`
-    /// lines explaining them.
-    pub fn to_key_file(&self, created: SystemTime) -> String {
-        let public_key = self.public_key();
+    /// Render a client's key file: the key's public key ID, which a server
+    /// lists among its authorized clients, and its private token, each on a
+    /// line of its own, with `#` lines explaining them. It holds no server
+    /// fingerprint, which a client's key has no use for.
+    pub fn to_client_key_file(&self, created: SystemTime) -> String {
         format!(
-            "# ML-DSA-87 authentication key\n\
+            "# ML-DSA-87 client authentication key\n\
              # Created: {}\n\
              #\n\
-             # Public key ID: to authorize this key, add this line to a server's\n\
+             # Public key ID: to authorize this client, add this line to a server's\n\
              # authorized-clients file, optionally followed by a space and a comment\n\
              # naming the client (such as \"alice laptop\").\n\
-             {}\n\
-             #\n\
-             # Server fingerprint: if this is a server's key, its clients pin this line.\n\
              {}\n\
              #\n\
              # Private key, keep secret:\n\
              {}\n",
             rfc3339_utc(created),
-            public_key.id(),
-            public_key.fingerprint(),
+            self.public_key().id(),
+            self.to_token()
+        )
+    }
+
+    /// Render a server's key file: the key's server fingerprint, which the
+    /// server's clients pin, and its private token, each on a line of its
+    /// own, with `#` lines explaining them. It holds no public key ID, which
+    /// a server's key has no use for.
+    pub fn to_server_key_file(&self, created: SystemTime) -> String {
+        format!(
+            "# ML-DSA-87 server authentication key\n\
+             # Created: {}\n\
+             #\n\
+             # Server fingerprint: this server's clients pin this line.\n\
+             {}\n\
+             #\n\
+             # Private key, keep secret:\n\
+             {}\n",
+            rfc3339_utc(created),
+            self.public_key().fingerprint(),
             self.to_token()
         )
     }
@@ -814,25 +830,44 @@ fn write_and_sync(file: &mut std::fs::File, content: &str) -> std::io::Result<()
     file.sync_all()
 }
 
-/// Shared implementation for application and standalone `generate-auth-key`
-/// commands.
+/// The role a command acts for, which decides the one name of a key it
+/// gives: a client's key is named by its public key ID, a server's by its
+/// server fingerprint.
 #[cfg(feature = "commands")]
-pub fn generate_auth_key_command(output: Option<&Path>, force: bool, json: bool) -> Result<()> {
+#[derive(Clone, Copy)]
+enum Role {
+    Client,
+    Server,
+}
+
+#[cfg(feature = "commands")]
+impl Role {
+    /// The JSON field that holds `public_key`'s name in this role, and the
+    /// name.
+    fn name(self, public_key: &PublicKey) -> (&'static str, String) {
+        match self {
+            Role::Client => ("public_key_id", public_key.id().to_string()),
+            Role::Server => ("fingerprint", public_key.fingerprint().to_string()),
+        }
+    }
+}
+
+#[cfg(feature = "commands")]
+fn generate_key_command(role: Role, output: Option<&Path>, force: bool, json: bool) -> Result<()> {
     let private_key = PrivateKey::generate()?;
     if json {
-        let public_key = private_key.public_key();
+        let (field, name) = role.name(&private_key.public_key());
         println!(
             "{}",
-            serde_json::json!({
-                "public_key_id": public_key.id().to_string(),
-                "fingerprint": public_key.fingerprint().to_string(),
-                "private_key": private_key.to_token(),
-            })
+            serde_json::json!({ field: name, "private_key": private_key.to_token() })
         );
         return Ok(());
     }
-
-    let key_file = private_key.to_key_file(SystemTime::now());
+    let created = SystemTime::now();
+    let key_file = match role {
+        Role::Client => private_key.to_client_key_file(created),
+        Role::Server => private_key.to_server_key_file(created),
+    };
     if let Some(path) = output.filter(|path| path.as_os_str() != "-") {
         write_private_key_file(path, &key_file, force)?;
     } else {
@@ -841,24 +876,51 @@ pub fn generate_auth_key_command(output: Option<&Path>, force: bool, json: bool)
     Ok(())
 }
 
-/// Shared implementation for application and standalone `show-auth-key`
-/// commands: print a private key file's public key ID, which a server lists
-/// among its authorized clients, or with `fingerprint` its server
-/// fingerprint, which clients pin.
 #[cfg(feature = "commands")]
-pub fn show_auth_key_command(path: &Path, fingerprint: bool, json: bool) -> Result<()> {
-    let key = load_private_key(path)?.public_key();
-    let (field, value) = if fingerprint {
-        ("fingerprint", key.fingerprint().to_string())
-    } else {
-        ("public_key_id", key.id().to_string())
-    };
+fn show_key_command(role: Role, path: &Path, json: bool) -> Result<()> {
+    let (field, name) = role.name(&load_private_key(path)?.public_key());
     if json {
-        println!("{}", serde_json::json!({ field: value }));
+        println!("{}", serde_json::json!({ field: name }));
     } else {
-        println!("{value}");
+        println!("{name}");
     }
     Ok(())
+}
+
+/// Shared implementation for application and standalone
+/// `generate-client-key` commands: generate a key and write its client key
+/// file ([`PrivateKey::to_client_key_file`]) to `output`, or to stdout when
+/// there is none or it is `-`. With `json`, print the key's public key ID
+/// and private token as one JSON object instead.
+#[cfg(feature = "commands")]
+pub fn generate_client_key_command(output: Option<&Path>, force: bool, json: bool) -> Result<()> {
+    generate_key_command(Role::Client, output, force, json)
+}
+
+/// Shared implementation for application and standalone
+/// `generate-server-key` commands: generate a key and write its server key
+/// file ([`PrivateKey::to_server_key_file`]) to `output`, or to stdout when
+/// there is none or it is `-`. With `json`, print the key's server
+/// fingerprint and private token as one JSON object instead.
+#[cfg(feature = "commands")]
+pub fn generate_server_key_command(output: Option<&Path>, force: bool, json: bool) -> Result<()> {
+    generate_key_command(Role::Server, output, force, json)
+}
+
+/// Shared implementation for application and standalone `show-client-key`
+/// commands: print a private key file's public key ID, which a server lists
+/// among its authorized clients.
+#[cfg(feature = "commands")]
+pub fn show_client_key_command(path: &Path, json: bool) -> Result<()> {
+    show_key_command(Role::Client, path, json)
+}
+
+/// Shared implementation for application and standalone `show-server-key`
+/// commands: print a private key file's server fingerprint, which the
+/// server's clients pin.
+#[cfg(feature = "commands")]
+pub fn show_server_key_command(path: &Path, json: bool) -> Result<()> {
+    show_key_command(Role::Server, path, json)
 }
 
 /// Format a timestamp as an RFC 3339 UTC instant without pulling a time crate
@@ -1207,31 +1269,28 @@ mod tests {
     }
 
     #[test]
-    fn key_file_round_trips_and_its_id_line_is_an_entry() {
+    fn client_key_file_round_trips_and_its_id_line_is_an_entry() {
         let private_key = key(42);
-        let fingerprint = private_key.public_key().fingerprint();
         let entry = private_key.public_key().id();
-        let file = private_key.to_key_file(UNIX_EPOCH);
+        let file = private_key.to_client_key_file(UNIX_EPOCH);
 
         assert_eq!(
             file,
             format!(
-                "# ML-DSA-87 authentication key\n\
+                "# ML-DSA-87 client authentication key\n\
                  # Created: 1970-01-01T00:00:00Z\n\
                  #\n\
-                 # Public key ID: to authorize this key, add this line to a server's\n\
+                 # Public key ID: to authorize this client, add this line to a server's\n\
                  # authorized-clients file, optionally followed by a space and a comment\n\
                  # naming the client (such as \"alice laptop\").\n\
                  {entry}\n\
-                 #\n\
-                 # Server fingerprint: if this is a server's key, its clients pin this line.\n\
-                 {fingerprint}\n\
                  #\n\
                  # Private key, keep secret:\n\
                  {}\n",
                 private_key.to_token()
             )
         );
+        assert!(!file.contains(FINGERPRINT_PREFIX));
         assert_eq!(
             parse_private_key(&file, "fixture").unwrap().to_token(),
             private_key.to_token()
@@ -1247,6 +1306,34 @@ mod tests {
             authorized.comment(&private_key.public_key()),
             Some("alice laptop")
         );
+    }
+
+    #[test]
+    fn server_key_file_round_trips_and_its_fingerprint_line_is_a_pin() {
+        let private_key = key(42);
+        let fingerprint = private_key.public_key().fingerprint();
+        let file = private_key.to_server_key_file(UNIX_EPOCH);
+
+        assert_eq!(
+            file,
+            format!(
+                "# ML-DSA-87 server authentication key\n\
+                 # Created: 1970-01-01T00:00:00Z\n\
+                 #\n\
+                 # Server fingerprint: this server's clients pin this line.\n\
+                 {fingerprint}\n\
+                 #\n\
+                 # Private key, keep secret:\n\
+                 {}\n",
+                private_key.to_token()
+            )
+        );
+        assert!(!file.contains(PUBLIC_KEY_ID_PREFIX));
+        assert_eq!(
+            parse_private_key(&file, "fixture").unwrap().to_token(),
+            private_key.to_token()
+        );
+
         let pin = file
             .lines()
             .find(|line| line.starts_with(FINGERPRINT_PREFIX))
@@ -1255,6 +1342,35 @@ mod tests {
             pin.parse::<Fingerprint>()
                 .unwrap()
                 .matches(&private_key.public_key())
+        );
+    }
+
+    /// The file 0.2.0 and 0.2.1 generated, holding both of the key's names,
+    /// which every 0.2 release reads.
+    #[test]
+    fn key_file_with_both_names_still_parses() {
+        let private_key = key(42);
+        let fingerprint = private_key.public_key().fingerprint();
+        let entry = private_key.public_key().id();
+        let file = format!(
+            "# ML-DSA-87 authentication key\n\
+             # Created: 1970-01-01T00:00:00Z\n\
+             #\n\
+             # Public key ID: to authorize this key, add this line to a server's\n\
+             # authorized-clients file, optionally followed by a space and a comment\n\
+             # naming the client (such as \"alice laptop\").\n\
+             {entry}\n\
+             #\n\
+             # Server fingerprint: if this is a server's key, its clients pin this line.\n\
+             {fingerprint}\n\
+             #\n\
+             # Private key, keep secret:\n\
+             {}\n",
+            private_key.to_token()
+        );
+        assert_eq!(
+            parse_private_key(&file, "fixture").unwrap().to_token(),
+            private_key.to_token()
         );
     }
 
@@ -1411,20 +1527,31 @@ mod tests {
 
     #[cfg(feature = "commands")]
     #[test]
-    fn command_writes_a_parseable_private_key_file() {
+    fn role_commands_write_a_key_file_naming_the_key_for_that_role_only() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("client.key");
-        generate_auth_key_command(Some(&path), false, false).unwrap();
-        let content = std::fs::read_to_string(&path).unwrap();
+
+        let client = directory.path().join("client.key");
+        generate_client_key_command(Some(&client), false, false).unwrap();
+        let content = std::fs::read_to_string(&client).unwrap();
         let public_key = parse_private_key(&content, "fixture").unwrap().public_key();
-        for line in [
-            public_key.id().to_string(),
-            public_key.fingerprint().to_string(),
-        ] {
-            assert!(content.lines().any(|content_line| content_line == line));
-        }
-        for (fingerprint, json) in [(false, false), (false, true), (true, false), (true, true)] {
-            show_auth_key_command(&path, fingerprint, json).unwrap();
+        let id = public_key.id().to_string();
+        assert!(content.lines().any(|line| line == id));
+        assert!(!content.contains(FINGERPRINT_PREFIX));
+
+        let server = directory.path().join("server.key");
+        generate_server_key_command(Some(&server), false, false).unwrap();
+        let content = std::fs::read_to_string(&server).unwrap();
+        let public_key = parse_private_key(&content, "fixture").unwrap().public_key();
+        let fingerprint = public_key.fingerprint().to_string();
+        assert!(content.lines().any(|line| line == fingerprint));
+        assert!(!content.contains(PUBLIC_KEY_ID_PREFIX));
+
+        // A key has no role of its own: either file shows either name.
+        for path in [&client, &server] {
+            for json in [false, true] {
+                show_client_key_command(path, json).unwrap();
+                show_server_key_command(path, json).unwrap();
+            }
         }
     }
 
