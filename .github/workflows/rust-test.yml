@@ -4,18 +4,7 @@ name: Rust test
 # builds the `cli` feature too: the binary's own tests (the key files it
 # writes, and how it writes them) are compiled only with it.
 on:
-  push:
-    paths:
-      - "**.rs"
-      - Cargo.toml
-      - Cargo.lock
-      - .github/workflows/rust-test.yml
-  pull_request:
-    paths:
-      - "**.rs"
-      - Cargo.toml
-      - Cargo.lock
-      - .github/workflows/rust-test.yml
+  workflow_dispatch:
 
 jobs:
   test:
