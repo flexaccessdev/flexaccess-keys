@@ -1,6 +1,12 @@
 name: Deploy install and key-generation scripts to Pages
 
 on:
+  push:
+    branches: ["main"]
+    paths:
+      - 'install.sh'
+      - 'install.ps1'
+      - 'scripts/**'
   workflow_dispatch:
 
 permissions:
