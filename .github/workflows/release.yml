@@ -22,7 +22,7 @@ jobs:
       release_title: ${{ steps.tag.outputs.release_title }}
       is_prerelease: ${{ steps.tag.outputs.is_prerelease }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Extract version from Cargo.toml
         id: version
         run: |
@@ -99,7 +99,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
 
       - name: Build Release
@@ -111,7 +111,7 @@ jobs:
           mkdir -p target/release
           mv target/${{ matrix.target }}/release/flexaccess-keys target/release/flexaccess-keys-${{ matrix.suffix }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.suffix }}
           path: target/release/flexaccess-keys-${{ matrix.suffix }}
@@ -121,7 +121,7 @@ jobs:
     runs-on: ${{ inputs.mac_runner }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
 
@@ -141,7 +141,7 @@ jobs:
           mkdir -p target/release
           mv target/aarch64-apple-darwin/release/flexaccess-keys target/release/flexaccess-keys-macos-arm64
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-macos-arm64
           path: target/release/flexaccess-keys-macos-arm64
@@ -150,22 +150,13 @@ jobs:
         if: success() && runner.environment == 'self-hosted'
         run: gha-cargo-cache save release-macos
 
-      - name: Empty the workspace (self-hosted runner)
-        # A self-hosted runner keeps the workspace after the job; the target dir
-        # is in the cache. devtools' claude/github-runners.md, "Cleanup and
-        # concurrent jobs".
-        if: always() && runner.environment == 'self-hosted'
-        run: |
-          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} + ||
-            echo "::warning::could not empty the workspace"
-
   build-windows:
     needs: setup
     if: needs.setup.outputs.is_prerelease == 'false'
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
 
       - name: Build Release
@@ -176,7 +167,7 @@ jobs:
         run: |
           move target\x86_64-pc-windows-msvc\release\flexaccess-keys.exe target\release\flexaccess-keys-windows-amd64.exe
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows-amd64
           path: target/release/flexaccess-keys-windows-amd64.exe
@@ -186,7 +177,7 @@ jobs:
     if: always() && needs.setup.result == 'success' && needs.build-linux.result == 'success' && needs.build-macos.result == 'success' && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: artifacts
