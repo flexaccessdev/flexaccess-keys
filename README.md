@@ -206,8 +206,9 @@ if ($?) {
 
 For Python, replace `node flexaccess-keys.mjs` with `uv run flexaccess-keys.py`.
 
-See [docs/scripts.md](docs/scripts.md) for how the scripts work and for
-copy-paste recipes that build the same keys inside your own tooling.
+See [Make keys without installing](https://flexaccess.dev/keys/scripts) on
+the website for how the scripts work and for copy-paste recipes that build the
+same keys inside your own tooling.
 
 ## Commands
 
