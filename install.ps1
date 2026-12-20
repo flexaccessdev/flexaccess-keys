@@ -392,12 +392,13 @@ Environment variables:
 
 Examples:
   .\install.ps1                              # Install latest release
-  .\install.ps1 v0.0.2               # Install specific release
+  .\install.ps1 v0.3.1                       # Install specific release
   .\install.ps1 -PreRelease                  # Install latest prerelease
   .\install.ps1 -DownloadOnly                # Download latest to current directory
-  .\install.ps1 -DownloadOnly v0.0.2 # Download specific release
+  .\install.ps1 -DownloadOnly v0.3.1         # Download specific release
   .\install.ps1 -Admin                       # Allow admin installation (not recommended)
-  `$env:RELEASE_TAG='latest'; .\install.ps1  # Use environment variable
+  `$env:RELEASE_TAG='v0.3.1'; .\install.ps1  # Pin a release through the environment
+  Remove-Item Env:RELEASE_TAG                # Unpin: back to the latest stable release
 
 Supported platforms: Windows (amd64)
 
